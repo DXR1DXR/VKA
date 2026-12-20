@@ -1,0 +1,1539 @@
+use crate::{
+    library::{Library, Track},
+    player::{Audio, Command, Event},
+    queue::{PlayQueue, RepeatMode},
+    settings::{self, Settings, Theme},
+    vk, *,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{
+        mpsc::{channel, Receiver, Sender},
+        Arc,
+    },
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    VkMine,
+    VkPlaylists,
+    VkForYou,
+    VkFriends,
+    VkSearch,
+    Local,
+    Liked,
+    Settings,
+}
+
+impl Page {
+    pub fn is_vk(self) -> bool {
+        matches!(
+            self,
+            Self::VkMine | Self::VkPlaylists | Self::VkForYou | Self::VkFriends | Self::VkSearch
+        )
+    }
+
+    pub fn section(self, query: &str) -> vk::Section {
+        match self {
+            Self::VkMine => vk::Section::Mine,
+            Self::VkPlaylists => vk::Section::Playlists,
+            Self::VkForYou => vk::Section::ForYou,
+            Self::VkFriends => vk::Section::Friends,
+            Self::VkSearch => vk::Section::Search(query.trim().to_owned()),
+            _ => vk::Section::Mine,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AuthTab {
+    Phone,
+    Qr,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuthStage {
+    Normal,
+    QrCode,
+    Methods(vk::AuthSession),
+    OtpCode {
+        session: vk::AuthSession,
+        method: vk::VerificationMethod,
+        info: String,
+    },
+    PasswordInput {
+        session: vk::AuthSession,
+    },
+    TwoFactor {
+        session: vk::AuthSession,
+        password: String,
+        mask: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Page(Page),
+    Back,
+    Add,
+    Toggle,
+    Prev,
+    Next,
+    Shuffle,
+    Repeat,
+    Mute,
+    Like(usize),
+    Play(usize),
+    Remove(usize),
+    AddVkTrack(usize),
+    Seek,
+    Volume,
+    ScrollTrack,
+    ScrollSettings,
+    Search,
+    Clear,
+    AuthTab(AuthTab),
+    NewQr,
+    SubmitQrCode,
+    LoginSubmit,
+    PickMethod(usize),
+    SwitchToQrFromMethods,
+    CancelAuthStage,
+    BackToMethods,
+    Remember,
+    Logout,
+    More,
+    PlayAll,
+    Refresh,
+    Export,
+    SetTheme(Theme),
+    ToggleCompact,
+    ToggleHideToTray,
+    ToggleAutostart,
+    CycleSeekStep,
+    ToggleHighlightPlayed,
+    ToggleRestoreLast,
+    OpenDataFolder,
+    ClearCache,
+}
+
+enum Reply {
+    QrStart(u64, Result<qr::Challenge, String>),
+    QrCheck(u64, Result<qr::State, String>),
+    QrValidate(u64, Result<bool, String>),
+    Local(Vec<Track>),
+    Auth(Result<vk::Account, String>, bool),
+    PhoneValidated(Result<vk::AuthSession, String>),
+    OtpSent(
+        vk::AuthSession,
+        vk::VerificationMethod,
+        Result<(String, String), String>,
+    ),
+    OtpVerified(vk::AuthSession, Result<vk::OtpOutcome, String>, bool),
+    PasswordAuth(
+        Result<vk::LoginOutcome, String>,
+        vk::AuthSession,
+        String,
+        bool,
+    ),
+    List(u64, vk::Section, usize, Result<vk::Items, String>),
+    Added(String, Result<(), String>),
+    Picture(String, Option<Vec<u8>>),
+}
+
+pub struct App {
+    pub hwnd: HWND,
+    pub w: i32,
+    pub h: i32,
+    pub scale: f64,
+    pub page: Page,
+    pub settings: Settings,
+    pub edit_primary: HWND,
+    pub edit_secret: HWND,
+    pub auth_tab: AuthTab,
+    pub auth_stage: AuthStage,
+    pub remember: bool,
+    pub saved: bool,
+    pub challenge: Option<Arc<qr::Challenge>>,
+    qr_id: u64,
+    pending: bool,
+    pub account: Option<Arc<vk::Account>>,
+    pub section: vk::Section,
+    pub more: bool,
+    pub images: HashMap<String, Vec<u8>>,
+    requests: HashSet<String>,
+    active: Vec<Track>,
+    pub library: Library,
+    pub shown: Vec<usize>,
+    pub query: String,
+    pub search: bool,
+    pub offset: usize,
+    pub settings_scroll: i32,
+    pub dragging: Option<Action>,
+    load_gen: u64,
+    cache: HashMap<String, (Vec<Track>, bool)>,
+    last_media_key: Option<std::time::Instant>,
+    pub now: Option<usize>,
+    pub audio: Audio,
+    pub playing: bool,
+    pub pos: f64,
+    pub duration: f64,
+    pub cover: Option<Vec<u8>>,
+    pub volume: u8,
+    pub muted_prev_vol: Option<u8>,
+    pub status: String,
+    pub order: PlayQueue,
+    pub hits: Vec<(RECT, Action)>,
+    pub hover: Option<Action>,
+    pub busy: bool,
+    pub tray_ok: bool,
+    pub force_exit: bool,
+    pub played: HashSet<String>,
+    pub added_vk: HashSet<String>,
+    generation: usize,
+    playlist: Vec<usize>,
+    pub api: Vec<Track>,
+    pub from_api: bool,
+    sender: Sender<Reply>,
+    receiver: Receiver<Reply>,
+    readonly: bool,
+}
+
+impl App {
+    pub fn new(hwnd: HWND) -> Self {
+        let (sender, receiver) = channel();
+        let data = Library::load();
+        let readonly = data.is_err();
+        let library = data.unwrap_or_default();
+        let settings = Settings::load();
+        let s = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f64 / 96.0;
+        let volume = library.volume.unwrap_or(72).min(100);
+        Self {
+            hwnd,
+            w: 0,
+            h: 0,
+            scale: s,
+            page: Page::VkMine,
+            settings,
+            edit_primary: auth::create_edit(hwnd, false, s),
+            edit_secret: auth::create_edit(hwnd, true, s),
+            auth_tab: AuthTab::Phone,
+            auth_stage: AuthStage::Normal,
+            remember: false,
+            saved: false,
+            challenge: None,
+            qr_id: 0,
+            pending: false,
+            account: None,
+            section: vk::Section::Mine,
+            more: false,
+            images: Default::default(),
+            requests: Default::default(),
+            active: vec![],
+            library,
+            shown: vec![],
+            query: String::new(),
+            search: false,
+            offset: 0,
+            settings_scroll: 0,
+            dragging: None,
+            load_gen: 0,
+            cache: Default::default(),
+            last_media_key: None,
+            now: None,
+            audio: Audio::start(hwnd as usize),
+            playing: false,
+            pos: 0.0,
+            duration: 0.0,
+            cover: None,
+            volume,
+            muted_prev_vol: None,
+            status: if readonly {
+                "Ошибка чтения library.json. Сохранение отключено.".into()
+            } else {
+                String::new()
+            },
+            order: PlayQueue::new(0, 1),
+            hits: vec![],
+            hover: None,
+            busy: false,
+            tray_ok: false,
+            force_exit: false,
+            played: HashSet::new(),
+            added_vk: HashSet::new(),
+            generation: 0,
+            playlist: vec![],
+            api: vec![],
+            from_api: false,
+            sender,
+            receiver,
+            readonly,
+        }
+    }
+
+    pub fn save(&mut self) {
+        self.library.volume = Some(self.volume);
+        if !self.readonly && self.library.save().is_err() {
+            self.status = "Не удалось сохранить медиатеку".into();
+        }
+    }
+
+    pub fn px(&self, n: i32) -> i32 {
+        (n as f64 * self.scale).round() as i32
+    }
+
+    pub fn row_h(&self) -> i32 {
+        if self.settings.compact_rows {
+            46
+        } else {
+            56
+        }
+    }
+
+    pub fn top(&self) -> i32 {
+        118
+    }
+
+    pub fn rows(&self) -> usize {
+        let bottom_pad = if self.more && self.page.is_vk() {
+            44
+        } else {
+            10
+        };
+        ((self.h - self.top() - auth::DECK_H - bottom_pad) / self.row_h()).max(1) as usize
+    }
+
+    pub fn visible_tracks(&self) -> &[Track] {
+        if self.page.is_vk() {
+            &self.api
+        } else {
+            &self.library.tracks
+        }
+    }
+
+    pub fn track(&self) -> Option<&Track> {
+        let i = self.now?;
+        if self.from_api {
+            self.active.get(i)
+        } else {
+            self.library.tracks.get(i)
+        }
+    }
+
+    pub fn settings_max_scroll(&self) -> i32 {
+        (812 - (self.h - auth::DECK_H)).max(0)
+    }
+
+    pub fn filter(&mut self) {
+        self.shown = if self.page.is_vk() {
+            let q = self.query.trim().to_lowercase();
+            if self.page == Page::VkSearch || q.is_empty() {
+                (0..self.api.len()).collect()
+            } else {
+                self.api
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.label().to_lowercase().contains(&q))
+                    .map(|(i, _)| i)
+                    .collect()
+            }
+        } else {
+            self.library.select(self.page == Page::Liked, &self.query)
+        };
+        self.offset = 0;
+    }
+
+    pub fn import(&mut self, paths: Vec<PathBuf>) {
+        if self.busy || paths.is_empty() {
+            return;
+        }
+        self.status = "Читаю аудиофайлы…".into();
+        self.busy = true;
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let _ = tx.send(Reply::Local(library::read(paths)));
+            post(h as _, BATCH, 0, 0);
+        });
+    }
+
+    pub fn sign_in(&mut self, token: String, user_id: Option<i64>, remember: bool) {
+        if self.busy {
+            return;
+        }
+        if !vk::valid_token(&token) {
+            self.status = "Введите токен доступа VK, а не пароль или ссылку.".into();
+            return;
+        }
+        self.busy = true;
+        self.status = "Проверяю профиль VK…".into();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let _ = tx.send(Reply::Auth(vk::verify_with_id(token, user_id), remember));
+            post(h as _, BATCH, 0, 0);
+        });
+    }
+
+    fn submit_phone_step(&mut self) {
+        if self.busy {
+            return;
+        }
+        let remember = self.remember;
+        let device_id = self.settings.device_id.clone();
+        match self.auth_stage.clone() {
+            AuthStage::Normal => {
+                let login = auth::read(self.edit_primary);
+                if login.is_empty() {
+                    self.status = "Введите телефон или email".into();
+                    return;
+                }
+                self.busy = true;
+                self.status = "Проверяю аккаунт VK…".into();
+                let tx = self.sender.clone();
+                let h = self.hwnd as usize;
+                std::thread::spawn(move || {
+                    let res = vk::start_phone_auth(&login, &device_id);
+                    let _ = tx.send(Reply::PhoneValidated(res));
+                    post(h as _, BATCH, 0, 0);
+                });
+            }
+            AuthStage::OtpCode {
+                session, method, ..
+            } => {
+                let code = auth::read(self.edit_primary);
+                if code.is_empty() {
+                    self.status = "Введите код подтверждения".into();
+                    return;
+                }
+                self.busy = true;
+                self.status = "Проверяю код…".into();
+                let tx = self.sender.clone();
+                let h = self.hwnd as usize;
+                std::thread::spawn(move || {
+                    let res = vk::verify_otp(&session, &method.name, &code, &device_id);
+                    let _ = tx.send(Reply::OtpVerified(session, res, remember));
+                    post(h as _, BATCH, 0, 0);
+                });
+            }
+            AuthStage::PasswordInput { session } => {
+                let password = auth::read(self.edit_secret);
+                if password.is_empty() {
+                    self.status = "Введите пароль".into();
+                    return;
+                }
+                self.busy = true;
+                self.status = "Выполняю вход…".into();
+                let tx = self.sender.clone();
+                let h = self.hwnd as usize;
+                std::thread::spawn(move || {
+                    let res = vk::login_password(
+                        &session.login,
+                        &password,
+                        None,
+                        Some(&session.sid),
+                        Some(&session.anon),
+                        &device_id,
+                    );
+                    let _ = tx.send(Reply::PasswordAuth(res, session, password, remember));
+                    post(h as _, BATCH, 0, 0);
+                });
+            }
+            AuthStage::TwoFactor {
+                session, password, ..
+            } => {
+                let code = auth::read(self.edit_primary);
+                if code.is_empty() {
+                    self.status = "Введите код подтверждения".into();
+                    return;
+                }
+                self.busy = true;
+                self.status = "Проверяю код…".into();
+                let tx = self.sender.clone();
+                let h = self.hwnd as usize;
+                std::thread::spawn(move || {
+                    let res = vk::login_password(
+                        &session.login,
+                        &password,
+                        Some(&code),
+                        Some(&session.sid),
+                        Some(&session.anon),
+                        &device_id,
+                    );
+                    let _ = tx.send(Reply::PasswordAuth(res, session, password, remember));
+                    post(h as _, BATCH, 0, 0);
+                });
+            }
+            AuthStage::QrCode | AuthStage::Methods(_) => {}
+        }
+    }
+
+    fn pick_method(&mut self, index: usize) {
+        if self.busy {
+            return;
+        }
+        let AuthStage::Methods(session) = self.auth_stage.clone() else {
+            return;
+        };
+        let Some(method) = session.methods.get(index).cloned() else {
+            return;
+        };
+        if method.name == "password" {
+            self.auth_stage = AuthStage::PasswordInput { session };
+            self.status.clear();
+            auth::layout(self);
+            unsafe {
+                SetFocus(self.edit_secret);
+            }
+            return;
+        }
+        self.busy = true;
+        self.status = "Запрашиваю код подтверждения…".into();
+        let device_id = self.settings.device_id.clone();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let res = vk::send_otp(&session, &method.name, &device_id);
+            let _ = tx.send(Reply::OtpSent(session, method, res));
+            post(h as _, BATCH, 0, 0);
+        });
+    }
+
+    fn submit_qr_code(&mut self) {
+        if self.pending {
+            return;
+        }
+        let Some(c) = self.challenge.clone() else {
+            return;
+        };
+        let code = auth::read(self.edit_primary);
+        if code.is_empty() {
+            self.status = "Введите 6-значный код с телефона".into();
+            return;
+        }
+        self.pending = true;
+        self.status = "Проверяю код…".into();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        let id = self.qr_id;
+        std::thread::spawn(move || {
+            let _ = tx.send(Reply::QrValidate(id, c.validate_code(&code)));
+            post(h as _, BATCH, 0, 0);
+        });
+    }
+
+    fn cache_key(section: &vk::Section) -> Option<String> {
+        match section {
+            vk::Section::Mine => Some("mine".into()),
+            vk::Section::ForYou => Some("foryou".into()),
+            vk::Section::Playlists => Some("playlists".into()),
+            vk::Section::Friends => Some("friends".into()),
+            vk::Section::Album { owner, id, .. } => Some(format!("album:{owner}_{id}")),
+            vk::Section::FriendAudio { id, .. } => Some(format!("friend:{id}")),
+            vk::Section::Search(_) => None,
+        }
+    }
+
+    pub fn fetch(&mut self) {
+        let section = match self.page {
+            Page::VkSearch => {
+                let q = self.query.trim();
+                if q.is_empty() {
+                    self.api.clear();
+                    self.shown.clear();
+                    self.more = false;
+                    self.section = vk::Section::Search(String::new());
+                    self.status = "Введите запрос и нажмите Enter".into();
+                    return;
+                }
+                vk::Section::Search(q.to_owned())
+            }
+            p => p.section(&self.query),
+        };
+        self.load(section, false);
+    }
+
+    pub fn load(&mut self, section: vk::Section, append: bool) {
+        self.load_opts(section, append, true);
+    }
+
+    pub fn load_opts(&mut self, section: vk::Section, append: bool, force: bool) {
+        let Some(account) = self.account.clone() else {
+            return;
+        };
+        if !matches!(section, vk::Section::Search(_)) && !append {
+            self.query.clear();
+        }
+        if !append && !force {
+            if let Some(key) = Self::cache_key(&section) {
+                if let Some((tracks, more)) = self.cache.get(&key).cloned() {
+                    self.load_gen += 1;
+                    self.busy = false;
+                    self.section = section;
+                    self.api = tracks;
+                    self.more = more;
+                    self.offset = 0;
+                    self.filter();
+                    self.status = if self.api.is_empty() {
+                        "Здесь пока пусто".into()
+                    } else {
+                        String::new()
+                    };
+                    self.pictures();
+                    return;
+                }
+            }
+        }
+        self.load_gen += 1;
+        let gen = self.load_gen;
+        let offset = if append { self.api.len() } else { 0 };
+        if !append {
+            self.api.clear();
+            self.shown.clear();
+            self.more = false;
+            self.offset = 0;
+        }
+        self.section = section.clone();
+        let device_id = self.settings.device_id.clone();
+        self.busy = true;
+        self.status = if append {
+            "Загрузка…".into()
+        } else {
+            String::new()
+        };
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let data = vk::fetch(&account, &section, offset, &device_id);
+            let _ = tx.send(Reply::List(gen, section, offset, data));
+            post(h as _, BATCH, 0, 0);
+        });
+    }
+
+    pub fn pictures(&mut self) {
+        let mut urls = vec![];
+        if let Some(acc) = &self.account {
+            if !acc.photo.is_empty()
+                && !self.images.contains_key(&acc.photo)
+                && self.requests.insert(acc.photo.clone())
+            {
+                urls.push(acc.photo.clone());
+            }
+        }
+        if self.page.is_vk() && self.account.is_some() {
+            for i in self.shown.iter().skip(self.offset).take(self.rows()) {
+                let Some(t) = self.api.get(*i) else { continue };
+                if self.requests.len() >= 5 {
+                    break;
+                }
+                if !t.art.is_empty()
+                    && !self.images.contains_key(&t.art)
+                    && self.requests.insert(t.art.clone())
+                {
+                    urls.push(t.art.clone());
+                }
+            }
+        }
+        for url in urls {
+            let tx = self.sender.clone();
+            let h = self.hwnd as usize;
+            std::thread::spawn(move || {
+                let bytes = vk::art(&url);
+                let _ = tx.send(Reply::Picture(url, bytes));
+                post(h as _, BATCH, 0, 0);
+            });
+        }
+    }
+
+    fn cancel_qr(&mut self) {
+        self.challenge = None;
+        self.qr_id += 1;
+        self.pending = false;
+        unsafe {
+            KillTimer(self.hwnd, 2);
+        }
+    }
+
+    pub fn maybe_auto_qr(&mut self) {
+        if self.page.is_vk()
+            && self.account.is_none()
+            && self.auth_tab == AuthTab::Qr
+            && self.auth_stage == AuthStage::Normal
+            && self.challenge.is_none()
+            && !self.pending
+            && !self.busy
+        {
+            self.begin_qr();
+        }
+    }
+
+    fn begin_qr(&mut self) {
+        if self.busy || self.pending {
+            return;
+        }
+        self.cancel_qr();
+        self.auth_stage = AuthStage::Normal;
+        self.pending = true;
+        self.status = "Получаю QR-код…".into();
+        let device_id = self.settings.device_id.clone();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        let id = self.qr_id;
+        std::thread::spawn(move || {
+            let _ = tx.send(Reply::QrStart(id, qr::Challenge::begin(&device_id)));
+            post(h as _, BATCH, 0, 0);
+        });
+    }
+
+    pub fn poll_qr(&mut self) {
+        if self.pending {
+            return;
+        }
+        let Some(c) = self.challenge.clone() else {
+            return;
+        };
+        self.pending = true;
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        let id = self.qr_id;
+        std::thread::spawn(move || {
+            let _ = tx.send(Reply::QrCheck(id, c.check()));
+            post(h as _, BATCH, 0, 0);
+        });
+    }
+
+    fn apply_theme_dwm(&self) {
+        let dark: i32 = if self.settings.theme.palette().is_light {
+            0
+        } else {
+            1
+        };
+        unsafe {
+            DwmSetWindowAttribute(self.hwnd, 20, (&dark as *const i32).cast(), 4);
+        }
+    }
+
+    fn finish_login(&mut self, a: vk::Account, remember: bool) {
+        let failed = if remember {
+            !auth::remember(&a)
+        } else {
+            !auth::forget()
+        };
+        self.saved = remember && !failed;
+        self.account = Some(Arc::new(a));
+        self.auth_stage = AuthStage::Normal;
+        self.cache.clear();
+        self.status.clear();
+        self.pictures();
+        if failed {
+            self.status = "Не удалось обновить сохранённый вход".into();
+        } else if self.page.is_vk() {
+            self.fetch();
+        }
+    }
+
+    pub fn results(&mut self) {
+        while let Ok(reply) = self.receiver.try_recv() {
+            match reply {
+                Reply::Picture(url, bytes) => {
+                    self.requests.remove(&url);
+                    let relevant = self.account.as_ref().is_some_and(|a| a.photo == url)
+                        || self.api.iter().any(|t| t.art == url);
+                    if relevant {
+                        if self.images.len() >= 192 {
+                            let avatar = self.account.as_ref().and_then(|a| {
+                                self.images
+                                    .get(&a.photo)
+                                    .map(|b| (a.photo.clone(), b.clone()))
+                            });
+                            self.images.clear();
+                            if let Some((k, v)) = avatar {
+                                self.images.insert(k, v);
+                            }
+                        }
+                        self.images.insert(url, bytes.unwrap_or_default());
+                    }
+                }
+                Reply::Added(path, res) => match res {
+                    Ok(()) => {
+                        self.added_vk.insert(path);
+                        self.status = "Трек добавлен в «Мою музыку»".into();
+                    }
+                    Err(e) => self.status = e,
+                },
+                Reply::QrStart(id, _) | Reply::QrCheck(id, _) | Reply::QrValidate(id, _)
+                    if id != self.qr_id => {}
+                Reply::QrStart(_, Ok(c)) => {
+                    self.challenge = Some(Arc::new(c));
+                    self.pending = false;
+                    self.status.clear();
+                    unsafe {
+                        SetTimer(self.hwnd, 2, 2000, None);
+                    }
+                }
+                Reply::QrStart(_, Err(e)) | Reply::QrCheck(_, Err(e)) => {
+                    self.cancel_qr();
+                    self.auth_stage = AuthStage::Normal;
+                    self.status = e;
+                }
+                Reply::QrValidate(_, Ok(true)) => {
+                    self.pending = false;
+                    self.auth_stage = AuthStage::Normal;
+                    self.status = "Код принят. Завершаем вход…".into();
+                    self.poll_qr();
+                }
+                Reply::QrValidate(_, Ok(false)) => {
+                    self.pending = false;
+                    self.status = "Неверный код. Попробуйте ещё раз".into();
+                }
+                Reply::QrValidate(_, Err(e)) => {
+                    self.pending = false;
+                    self.status = e;
+                }
+                Reply::QrCheck(_, Ok(qr::State::Ready(a))) => {
+                    self.cancel_qr();
+                    self.busy = false;
+                    self.finish_login(a, self.remember);
+                }
+                Reply::QrCheck(_, Ok(qr::State::NeedCode)) => {
+                    self.pending = false;
+                    if self.auth_stage != AuthStage::QrCode {
+                        self.auth_stage = AuthStage::QrCode;
+                        self.status = "Введите код из приложения VK на телефоне".into();
+                        auth::layout(self);
+                        unsafe {
+                            SetFocus(self.edit_primary);
+                        }
+                    }
+                }
+                Reply::QrCheck(_, Ok(qr::State::Confirm)) => {
+                    self.pending = false;
+                    self.status = "Подтвердите вход в приложении VK".into();
+                }
+                Reply::QrCheck(_, Ok(qr::State::Waiting)) => {
+                    self.pending = false;
+                }
+                Reply::Auth(Ok(a), remember) => {
+                    self.busy = false;
+                    self.finish_login(a, remember);
+                }
+                Reply::Auth(Err(e), _) => {
+                    self.busy = false;
+                    self.status = e;
+                }
+                Reply::PhoneValidated(Ok(session)) => {
+                    self.busy = false;
+                    self.status.clear();
+                    self.auth_stage = AuthStage::Methods(session);
+                    auth::layout(self);
+                }
+                Reply::PhoneValidated(Err(e)) => {
+                    self.busy = false;
+                    self.status = e;
+                }
+                Reply::OtpSent(mut session, method, Ok((new_sid, info))) => {
+                    self.busy = false;
+                    session.sid = new_sid;
+                    self.status.clear();
+                    self.auth_stage = AuthStage::OtpCode {
+                        session,
+                        method,
+                        info,
+                    };
+                    auth::layout(self);
+                    unsafe {
+                        SetFocus(self.edit_primary);
+                    }
+                }
+                Reply::OtpSent(_, _, Err(e)) => {
+                    self.busy = false;
+                    self.status = e;
+                }
+                Reply::OtpVerified(_, Ok(vk::OtpOutcome::Ready(a)), remember) => {
+                    self.busy = false;
+                    self.finish_login(a, remember);
+                }
+                Reply::OtpVerified(mut session, Ok(vk::OtpOutcome::NeedPassword { sid }), _) => {
+                    self.busy = false;
+                    session.sid = sid;
+                    self.status.clear();
+                    self.auth_stage = AuthStage::PasswordInput { session };
+                    auth::layout(self);
+                    unsafe {
+                        SetFocus(self.edit_secret);
+                    }
+                }
+                Reply::OtpVerified(_, Err(e), _) => {
+                    self.busy = false;
+                    self.status = e;
+                }
+                Reply::PasswordAuth(Ok(vk::LoginOutcome::Ready(a)), _, _, remember) => {
+                    self.busy = false;
+                    self.finish_login(a, remember);
+                }
+                Reply::PasswordAuth(
+                    Ok(vk::LoginOutcome::Need2Fa { mask }),
+                    session,
+                    password,
+                    _,
+                ) => {
+                    self.busy = false;
+                    self.auth_stage = AuthStage::TwoFactor {
+                        session,
+                        password,
+                        mask: mask.clone(),
+                    };
+                    self.status = if mask.is_empty() {
+                        "Введите код двухфакторной аутентификации".into()
+                    } else {
+                        format!("Введите код подтверждения ({mask})")
+                    };
+                    auth::layout(self);
+                    unsafe {
+                        SetFocus(self.edit_primary);
+                    }
+                }
+                Reply::PasswordAuth(Err(e), _, _, _) => {
+                    self.busy = false;
+                    self.status = e;
+                }
+                Reply::List(gen, _, _, _) if gen != self.load_gen => {}
+                Reply::List(_, _, _, Err(e)) => {
+                    self.busy = false;
+                    self.status = e;
+                }
+                Reply::List(_, section, offset, Ok(data)) => {
+                    self.busy = false;
+                    if offset == 0 {
+                        self.api.clear();
+                        self.offset = 0;
+                    }
+                    self.section = section.clone();
+                    self.more = data.more;
+                    self.api.extend(data.tracks);
+                    if let Some(key) = Self::cache_key(&section) {
+                        self.cache.insert(key, (self.api.clone(), self.more));
+                    }
+                    self.status = if self.api.is_empty() {
+                        "Здесь пока пусто".into()
+                    } else if !matches!(self.section, vk::Section::Playlists | vk::Section::Friends)
+                        && self.api.iter().all(|t| t.stream.is_empty())
+                    {
+                        "VK не выдал ссылки на воспроизведение".into()
+                    } else {
+                        String::new()
+                    };
+                    if self.page.is_vk() {
+                        self.filter();
+                    }
+                }
+                Reply::Local(list) => {
+                    self.busy = false;
+                    let n = self.library.tracks.len();
+                    self.library.add(list);
+                    self.go(Page::Local);
+                    self.status = format!("Добавлено: {}", self.library.tracks.len() - n);
+                    self.save();
+                }
+            }
+        }
+        auth::layout(self);
+        self.pictures();
+    }
+
+    fn reset_queue(&mut self, i: usize) {
+        self.playlist = self
+            .shown
+            .iter()
+            .copied()
+            .filter(|&j| {
+                self.visible_tracks()
+                    .get(j)
+                    .is_some_and(|t| t.album.is_none() && (!t.remote() || !t.stream.is_empty()))
+            })
+            .collect();
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let mut order = PlayQueue::new(self.playlist.len(), seed);
+        if let Some(j) = self.playlist.iter().position(|v| *v == i) {
+            order.jump_to(j);
+        }
+        order.set_repeat(self.order.repeat());
+        order.set_shuffle(self.order.is_shuffled());
+        self.order = order;
+        self.from_api = self.page.is_vk();
+        if self.from_api {
+            self.active = self.api.clone();
+        } else {
+            self.active.clear();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.generation += 1;
+        self.audio.send(Command::Stop);
+        self.now = None;
+        self.cover = None;
+        self.pos = 0.0;
+        self.duration = 0.0;
+        self.playing = false;
+        self.playlist.clear();
+        self.order = PlayQueue::new(0, 1);
+        self.from_api = false;
+        self.active.clear();
+    }
+
+    fn start(&mut self, index: usize) {
+        self.now = Some(index);
+        let Some(t) = self.track().cloned() else {
+            self.stop();
+            return;
+        };
+        self.pos = 0.0;
+        self.duration = t.seconds as f64;
+        self.cover = None;
+        self.status.clear();
+        if self.from_api {
+            if t.stream.is_empty() {
+                self.stop();
+                self.status = "VK не выдал ссылку на трек".into();
+                return;
+            }
+            self.cover = self.images.get(&t.art).filter(|b| !b.is_empty()).cloned();
+        }
+        if !self.from_api {
+            self.library.last = t.path.clone();
+        }
+        self.generation += 1;
+        self.audio
+            .send(Command::Open(self.generation, t, self.volume));
+    }
+
+    fn step(&mut self, back: bool, automatic: bool) {
+        if self.order.is_empty() {
+            if let Some(&i) = self.shown.first() {
+                self.choose(i);
+            }
+            return;
+        }
+        let repeat = self.order.repeat();
+        if !automatic && repeat == RepeatMode::One {
+            self.order.set_repeat(RepeatMode::All);
+        }
+        let next = if back {
+            self.order.prev()
+        } else {
+            self.order.advance()
+        };
+        self.order.set_repeat(repeat);
+        if let Some(p) = next {
+            self.start(self.playlist[p]);
+        } else if automatic {
+            self.playing = false;
+            self.pos = 0.0;
+            self.audio.send(Command::Seek(0.0));
+            self.audio.send(Command::Poll);
+        } else {
+            let p = if back { self.order.len() - 1 } else { 0 };
+            let i = self.playlist[p];
+            self.order.jump_to(p);
+            self.start(i);
+        }
+    }
+
+    fn media_debounced(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if self
+            .last_media_key
+            .is_some_and(|prev| now.duration_since(prev).as_millis() < 260)
+        {
+            return true;
+        }
+        self.last_media_key = Some(now);
+        false
+    }
+
+    pub fn smart_prev(&mut self, from_media_key: bool) {
+        if from_media_key && self.media_debounced() {
+            return;
+        }
+        if self.now.is_some() && self.pos > 3.5 {
+            self.pos = 0.0;
+            self.audio.send(Command::Seek(0.0));
+            self.audio.send(Command::Poll);
+        } else {
+            self.step(true, false);
+        }
+    }
+
+    pub fn smart_next(&mut self, from_media_key: bool) {
+        if from_media_key && self.media_debounced() {
+            return;
+        }
+        self.step(false, false);
+    }
+
+    pub fn smart_toggle(&mut self, from_media_key: bool) {
+        if from_media_key && self.media_debounced() {
+            return;
+        }
+        self.act(Action::Toggle, 0);
+    }
+
+    pub fn events(&mut self) {
+        while let Ok((n, e)) = self.audio.rx.try_recv() {
+            if n != self.generation {
+                continue;
+            }
+            match e {
+                Event::StateChanged => self.audio.send(Command::Poll),
+                Event::Next => self.smart_next(true),
+                Event::Previous => self.smart_prev(true),
+                Event::Position(p, d, b) => {
+                    self.pos = p;
+                    if d > 0.0 {
+                        self.duration = d;
+                    }
+                    self.playing = b;
+                }
+                Event::Cover(bytes) => self.cover = Some(bytes),
+                Event::End => {
+                    if let Some(t) = self.track() {
+                        self.played.insert(t.path.clone());
+                    }
+                    self.step(false, true);
+                }
+                Event::Error(reason) => {
+                    self.stop();
+                    self.status = if reason.is_empty() {
+                        "Не удалось воспроизвести.".into()
+                    } else {
+                        format!("Ошибка: {reason}")
+                    };
+                }
+            }
+        }
+    }
+
+    pub fn go(&mut self, page: Page) {
+        let leaving_auth = self.page.is_vk() && !page.is_vk();
+        if leaving_auth {
+            self.cancel_qr();
+            self.auth_stage = AuthStage::Normal;
+        }
+        self.page = page;
+        self.offset = 0;
+        self.settings_scroll = 0;
+        if page != Page::VkSearch {
+            self.query.clear();
+        }
+        self.search = page == Page::VkSearch && self.account.is_some();
+        self.status.clear();
+        if page.is_vk() {
+            if self.account.is_some() {
+                if page == Page::VkSearch {
+                    self.load_gen += 1;
+                    self.busy = false;
+                    self.api.clear();
+                    self.shown.clear();
+                    self.more = false;
+                    self.section = vk::Section::Search(String::new());
+                } else {
+                    self.load_opts(page.section(&self.query), false, false);
+                }
+            } else {
+                self.load_gen += 1;
+                self.busy = false;
+                self.api.clear();
+                self.shown.clear();
+                self.maybe_auto_qr();
+            }
+        } else {
+            self.load_gen += 1;
+            self.busy = false;
+            self.filter();
+        }
+        auth::layout(self);
+        if page == Page::Local
+            && self.settings.restore_last_track
+            && self.now.is_none()
+            && self.order.is_empty()
+        {
+            if let Some(i) = self
+                .library
+                .tracks
+                .iter()
+                .position(|t| t.path == self.library.last)
+            {
+                self.reset_queue(i);
+            }
+        }
+        self.pictures();
+    }
+
+    pub fn selected(&self, i: usize) -> bool {
+        self.track()
+            .zip(self.visible_tracks().get(i))
+            .is_some_and(|(x, y)| x.path == y.path && y.album.is_none())
+    }
+
+    fn choose(&mut self, i: usize) {
+        let Some(t) = self.visible_tracks().get(i) else {
+            return;
+        };
+        if let Some(album) = t.album.clone() {
+            self.load(album, false);
+            return;
+        }
+        if t.remote() && t.stream.is_empty() {
+            self.status = "У этой записи нет доступного потока".into();
+            return;
+        }
+        self.reset_queue(i);
+        self.start(i);
+    }
+
+    pub fn hit(&self, x: i32, y: i32) -> Option<Action> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            .map(|(_, a)| *a)
+    }
+
+    pub fn seek_bar_rect(&self) -> (i32, i32) {
+        let area_w = (self.w - auth::SIDEBAR_W).max(400);
+        let center_x = auth::SIDEBAR_W + area_w / 2;
+        let bar_w = (area_w - 420).clamp(180, 420);
+        (center_x - bar_w / 2, bar_w)
+    }
+
+    pub fn vol_bar_rect(&self) -> (i32, i32) {
+        let bar_w = 88;
+        (self.w - 150, bar_w)
+    }
+
+    pub fn act_drag(&mut self, a: Action, x: i32, y: i32) {
+        match a {
+            Action::Seek => {
+                let (bx, bw) = self.seek_bar_rect();
+                let r = ((x - bx) as f64 / bw as f64).clamp(0.0, 1.0);
+                if self.duration > 0.0 {
+                    self.pos = self.duration * r;
+                }
+                self.audio.send(Command::Seek(r));
+                self.audio.send(Command::Poll);
+            }
+            Action::Volume => {
+                let (vx, vw) = self.vol_bar_rect();
+                let v = (((x - vx) as f64 / vw as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8;
+                self.volume = v;
+                if v > 0 {
+                    self.muted_prev_vol = None;
+                }
+                self.audio.send(Command::Volume(self.volume));
+            }
+            Action::ScrollTrack => {
+                let max_off = self.shown.len().saturating_sub(self.rows());
+                if max_off > 0 {
+                    let top = self.top() + 4;
+                    let total_h = (self.rows() as i32 * self.row_h()).max(40);
+                    let r = ((y - top) as f64 / total_h as f64).clamp(0.0, 1.0);
+                    self.offset = (r * max_off as f64).round() as usize;
+                    self.pictures();
+                }
+            }
+            Action::ScrollSettings => {
+                let max_scroll = self.settings_max_scroll();
+                if max_scroll > 0 {
+                    let top = 100;
+                    let total_h = (self.h - auth::DECK_H - top - 8).max(40);
+                    let r = ((y - top) as f64 / total_h as f64).clamp(0.0, 1.0);
+                    self.settings_scroll = (r * max_scroll as f64).round() as i32;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn act(&mut self, a: Action, x: i32) {
+        use Action::*;
+        if !matches!(a, Search | Clear) {
+            self.search = false;
+        }
+        match a {
+            Page(p) => self.go(p),
+            Back => match self.section {
+                vk::Section::Album { .. } => self.load_opts(vk::Section::Playlists, false, false),
+                vk::Section::FriendAudio { .. } => {
+                    self.load_opts(vk::Section::Friends, false, false)
+                }
+                _ => self.load_opts(self.page.section(&self.query), false, false),
+            },
+            Add => post(self.hwnd, OPEN_FILE, 0, 0),
+            Export => post(self.hwnd, SAVE_FILE, 0, 0),
+            AuthTab(tab) => {
+                if !self.busy && self.auth_tab != tab {
+                    self.cancel_qr();
+                    self.auth_stage = AuthStage::Normal;
+                    self.auth_tab = tab;
+                    self.status.clear();
+                    auth::layout(self);
+                    match tab {
+                        crate::app::AuthTab::Qr => self.begin_qr(),
+                        crate::app::AuthTab::Phone => unsafe {
+                            SetFocus(self.edit_primary);
+                        },
+                    }
+                }
+            }
+            NewQr => self.begin_qr(),
+            SubmitQrCode => self.submit_qr_code(),
+            PickMethod(i) => self.pick_method(i),
+            SwitchToQrFromMethods => {
+                if !self.busy {
+                    self.cancel_qr();
+                    self.auth_stage = AuthStage::Normal;
+                    self.auth_tab = crate::app::AuthTab::Qr;
+                    self.status.clear();
+                    auth::layout(self);
+                    self.begin_qr();
+                }
+            }
+            BackToMethods => {
+                let maybe_session = match self.auth_stage.clone() {
+                    AuthStage::OtpCode { session, .. }
+                    | AuthStage::PasswordInput { session }
+                    | AuthStage::TwoFactor { session, .. } => Some(session),
+                    _ => None,
+                };
+                if let Some(session) = maybe_session {
+                    self.auth_stage = AuthStage::Methods(session);
+                    self.status.clear();
+                    auth::layout(self);
+                } else {
+                    self.auth_stage = AuthStage::Normal;
+                    self.status.clear();
+                    auth::layout(self);
+                }
+            }
+            CancelAuthStage => {
+                self.auth_stage = AuthStage::Normal;
+                self.status.clear();
+                auth::layout(self);
+                if self.auth_tab == crate::app::AuthTab::Qr && self.challenge.is_none() {
+                    self.begin_qr();
+                } else if self.auth_tab == crate::app::AuthTab::Phone {
+                    unsafe {
+                        SetFocus(self.edit_primary);
+                    }
+                }
+            }
+            LoginSubmit => match self.auth_tab {
+                crate::app::AuthTab::Phone => self.submit_phone_step(),
+                crate::app::AuthTab::Qr => {
+                    if self.auth_stage == AuthStage::QrCode {
+                        self.submit_qr_code();
+                    }
+                }
+            },
+            Remember => self.remember = !self.remember,
+            Logout => {
+                if !self.busy {
+                    if self.from_api {
+                        self.stop();
+                    }
+                    self.api.clear();
+                    self.images.clear();
+                    self.cache.clear();
+                    self.added_vk.clear();
+                    self.account = None;
+                    self.auth_tab = crate::app::AuthTab::Phone;
+                    self.auth_stage = AuthStage::Normal;
+                    self.cancel_qr();
+                    self.remember = false;
+                    self.more = false;
+                    self.section = vk::Section::Mine;
+                    self.saved = !auth::forget();
+                    self.go(crate::app::Page::VkMine);
+                    if self.saved {
+                        self.status = "Не удалось удалить токен из диспетчера Windows".into();
+                    }
+                }
+            }
+            Refresh => self.load(self.section.clone(), false),
+            More => self.load(self.section.clone(), true),
+            PlayAll => {
+                if let Some(i) = self.shown.iter().copied().find(|&i| {
+                    self.visible_tracks()
+                        .get(i)
+                        .is_some_and(|t| t.album.is_none() && (!t.remote() || !t.stream.is_empty()))
+                }) {
+                    self.choose(i);
+                }
+            }
+            AddVkTrack(i) => {
+                let (Some(acc), Some(t)) = (self.account.clone(), self.api.get(i).cloned()) else {
+                    return;
+                };
+                if let Some(ids) = t.path.strip_prefix("vk:") {
+                    if let Some((o, id)) = ids.split_once('_') {
+                        if let (Ok(owner_id), Ok(audio_id)) = (o.parse::<i64>(), id.parse::<i64>())
+                        {
+                            let tx = self.sender.clone();
+                            let h = self.hwnd as usize;
+                            let path = t.path.clone();
+                            std::thread::spawn(move || {
+                                let res = vk::add_audio(&acc, owner_id, audio_id);
+                                let _ = tx.send(Reply::Added(path, res));
+                                post(h as _, BATCH, 0, 0);
+                            });
+                        }
+                    }
+                }
+            }
+            Toggle => {
+                if self.now.is_some() {
+                    self.audio.send(Command::Toggle);
+                } else if let Some(p) = self.order.current() {
+                    self.start(self.playlist[p]);
+                } else {
+                    self.step(false, false);
+                }
+            }
+            Next => self.smart_next(false),
+            Prev => self.smart_prev(false),
+            Shuffle => self.order.set_shuffle(!self.order.is_shuffled()),
+            Repeat => self.order.set_repeat(match self.order.repeat() {
+                RepeatMode::Off => RepeatMode::All,
+                RepeatMode::All => RepeatMode::One,
+                RepeatMode::One => RepeatMode::Off,
+            }),
+            Mute => {
+                if self.volume > 0 {
+                    self.muted_prev_vol = Some(self.volume);
+                    self.volume = 0;
+                } else {
+                    self.volume = self.muted_prev_vol.take().unwrap_or(70);
+                }
+                self.audio.send(Command::Volume(self.volume));
+            }
+            Play(i) => self.choose(i),
+            Like(i) => {
+                if let Some(t) = self.library.tracks.get(i) {
+                    if !self.library.liked.remove(&t.path) {
+                        self.library.liked.insert(t.path.clone());
+                    }
+                    if self.page == crate::app::Page::Liked {
+                        self.filter();
+                    }
+                    self.save();
+                }
+            }
+            Remove(i) => {
+                if i < self.library.tracks.len() {
+                    if !self.from_api {
+                        if self.now == Some(i) {
+                            self.stop();
+                        } else {
+                            let n = self.now.map(|p| if p > i { p - 1 } else { p });
+                            self.playlist.retain(|p| *p != i);
+                            for p in &mut self.playlist {
+                                if *p > i {
+                                    *p -= 1;
+                                }
+                            }
+                            let mut queue =
+                                PlayQueue::new(self.playlist.len(), self.generation as u64);
+                            if let Some(current) = n {
+                                if let Some(index) =
+                                    self.playlist.iter().position(|p| *p == current)
+                                {
+                                    queue.jump_to(index);
+                                }
+                            }
+                            queue.set_repeat(self.order.repeat());
+                            queue.set_shuffle(self.order.is_shuffled());
+                            self.order = queue;
+                            self.now = n;
+                        }
+                    }
+                    let t = self.library.tracks.remove(i);
+                    self.library.liked.remove(&t.path);
+                    self.filter();
+                    self.save();
+                }
+            }
+            Seek | Volume => self.act_drag(a, x, 0),
+            ScrollTrack | ScrollSettings => {}
+            Search => self.search = true,
+            Clear => {
+                self.query.clear();
+                self.filter();
+            }
+            SetTheme(theme) => {
+                self.settings.theme = theme;
+                let _ = self.settings.save();
+                self.apply_theme_dwm();
+                unsafe {
+                    InvalidateRect(self.edit_primary, null(), 1);
+                    InvalidateRect(self.edit_secret, null(), 1);
+                }
+            }
+            ToggleCompact => {
+                self.settings.compact_rows = !self.settings.compact_rows;
+                let _ = self.settings.save();
+            }
+            ToggleHideToTray => {
+                self.settings.hide_to_tray_on_close = !self.settings.hide_to_tray_on_close;
+                let _ = self.settings.save();
+            }
+            ToggleAutostart => {
+                let next = !self.settings.autostart;
+                if settings::apply_autostart(next) {
+                    self.settings.autostart = next;
+                    let _ = self.settings.save();
+                } else {
+                    self.status = "Не удалось изменить автозапуск".into();
+                }
+            }
+            CycleSeekStep => {
+                self.settings.seek_step_secs = match self.settings.seek_step_secs {
+                    5 => 10,
+                    10 => 15,
+                    _ => 5,
+                };
+                let _ = self.settings.save();
+            }
+            ToggleHighlightPlayed => {
+                self.settings.highlight_played = !self.settings.highlight_played;
+                let _ = self.settings.save();
+            }
+            ToggleRestoreLast => {
+                self.settings.restore_last_track = !self.settings.restore_last_track;
+                let _ = self.settings.save();
+            }
+            OpenDataFolder => settings::open_data_folder(),
+            ClearCache => {
+                self.images.clear();
+                self.requests.clear();
+                self.status = "Кэш обложек очищен".into();
+                self.pictures();
+            }
+        }
+    }
+
+    pub fn tick(&self) {
+        unsafe {
+            KillTimer(self.hwnd, 1);
+            if self.playing && IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 {
+                SetTimer(self.hwnd, 1, 500, None);
+            }
+        }
+    }
+}

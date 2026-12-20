@@ -1,0 +1,35 @@
+[package]
+name = "vka"
+version = "0.1.0"
+edition = "2021"
+description = "VKA (VKAudio) desktop player for Windows"
+
+[[bin]]
+name = "vka"
+path = "src/main.rs"
+
+[[bin]]
+name = "vka-setup"
+path = "src/setup.rs"
+
+[dependencies]
+windows = { version = "0.61", features = ["Foundation","Media_Core","Media_Playback","Media_Streaming_Adaptive","Media","Storage","Storage_Streams","Storage_FileProperties","Web_Http","Web_Http_Headers"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation","Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_UI_Controls_Dialogs","Win32_UI_Input_KeyboardAndMouse","Win32_UI_Shell","Win32_System_Com","Win32_UI_HiDpi","Win32_Graphics_Dwm","Win32_System_Threading","Win32_Security","Win32_Security_Credentials"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+ureq = { version="3", default-features=false, features=["native-tls","json"] }
+lofty = "0.22"
+image = { version = "0.25", default-features = false, features = ["png","jpeg"] }
+qrcodegen = "1.8.0"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+panic = "abort"
+codegen-units = 1
+

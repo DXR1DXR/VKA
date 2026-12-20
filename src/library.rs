@@ -1,0 +1,231 @@
+use lofty::{prelude::*, probe::Probe};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Track {
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub seconds: u64,
+    #[serde(skip)]
+    pub stream: String,
+    #[serde(skip)]
+    pub art: String,
+    #[serde(skip)]
+    pub album: Option<crate::vk::Section>,
+}
+impl Track {
+    pub fn remote(&self) -> bool {
+        self.path.starts_with("vk:")
+    }
+    pub fn label(&self) -> String {
+        format!("{} — {}", self.artist, self.title)
+    }
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Library {
+    pub tracks: Vec<Track>,
+    pub liked: HashSet<String>,
+    pub volume: Option<u8>,
+    pub last: String,
+}
+pub fn home() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .expect("LOCALAPPDATA")
+        .join("VKA")
+}
+impl Library {
+    pub fn load() -> io::Result<Self> {
+        let file = home().join("library.json");
+        if !file.try_exists()? {
+            return Ok(Self::default());
+        }
+        Ok(serde_json::from_slice(&fs::read(file)?)?)
+    }
+    pub fn save(&self) -> io::Result<()> {
+        let d = home();
+        fs::create_dir_all(&d)?;
+        let tmp = d.join(format!("library.{}.tmp", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec(self)?)?;
+        fs::rename(tmp, d.join("library.json"))
+    }
+    pub fn add(&mut self, tracks: Vec<Track>) {
+        let mut seen: HashSet<String> = self.tracks.iter().map(|t| t.path.to_lowercase()).collect();
+        self.tracks.extend(
+            tracks
+                .into_iter()
+                .filter(|t| seen.insert(t.path.to_lowercase())),
+        );
+    }
+    pub fn select(&self, liked: bool, query: &str) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                (!liked || self.liked.contains(&t.path))
+                    && (q.is_empty() || t.label().to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+pub fn read(paths: Vec<PathBuf>) -> Vec<Track> {
+    let mut files = vec![];
+    for p in paths {
+        if p.is_dir() {
+            if let Ok(entries) = fs::read_dir(p) {
+                let mut list: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                list.sort();
+                files.extend(list)
+            }
+        } else if matches!(ext(&p).as_str(), "m3u8" | "m3u") {
+            if let Ok(s) = fs::read_to_string(&p) {
+                let parent = p.parent().unwrap_or(Path::new("."));
+                files.extend(
+                    s.trim_start_matches('\u{feff}')
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && !s.starts_with('#')
+                                && !s.contains("://")
+                                && !s.starts_with("\\\\")
+                                && !s.starts_with("//")
+                        })
+                        .map(|s| parent.join(s)),
+                );
+            }
+        } else {
+            files.push(p)
+        }
+    }
+    files
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                ext(p).as_str(),
+                "mp3" | "aac" | "m4a" | "flac" | "wav" | "wma" | "ogg" | "opus"
+            ) && p.is_file()
+        })
+        .map(|p| {
+            let mut t = Track {
+                path: p.to_string_lossy().to_string(),
+                title: p
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
+                artist: "Неизвестный исполнитель".into(),
+                ..Default::default()
+            };
+            if let Some(tagged) = probe(&p) {
+                t.seconds = tagged.properties().duration().as_secs();
+                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                    if let Some(x) = tag.title() {
+                        t.title = x.to_string()
+                    }
+                    if let Some(x) = tag.artist() {
+                        t.artist = x.to_string()
+                    }
+                }
+            }
+            t
+        })
+        .collect()
+}
+fn ext(p: &Path) -> String {
+    p.extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+fn probe(p: &Path) -> Option<lofty::file::TaggedFile> {
+    Probe::open(p).ok()?.guess_file_type().ok()?.read().ok()
+}
+pub fn artwork(path: &str) -> Option<Vec<u8>> {
+    let file = probe(Path::new(path))?;
+    let tag = file.primary_tag().or_else(|| file.first_tag())?;
+    let pic = tag.pictures().first()?;
+    if pic.data().len() > 12_000_000 {
+        return None;
+    }
+    decode(pic.data())
+}
+pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    limits.max_image_width = Some(6000);
+    limits.max_image_height = Some(6000);
+    reader.limits(limits);
+    let mut data = reader
+        .decode()
+        .ok()?
+        .resize_to_fill(128, 128, image::imageops::FilterType::Triangle)
+        .into_rgba8()
+        .into_raw();
+    for px in data.as_chunks_mut::<4>().0 {
+        px.swap(0, 2)
+    }
+    Some(data)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn library_search() {
+        let mut l = Library::default();
+        let t = Track {
+            title: "Звёзды".into(),
+            path: "C:\\DIR\\music.mp3".into(),
+            artist: "Луна".into(),
+            ..Default::default()
+        };
+        l.add(vec![t.clone(), t.clone()]);
+        assert_eq!(l.select(false, "  ЗвЁ "), [0]);
+        assert!(l.select(true, "").is_empty());
+        l.liked.insert(t.path);
+        assert_eq!(l.select(true, "лУна"), [0]);
+    }
+    #[test]
+    fn stream_is_private() {
+        let t = Track {
+            stream: "signed-stream".into(),
+            ..Default::default()
+        };
+        assert!(!serde_json::to_string(&t).unwrap().contains("signed-stream"));
+    }
+}
+#[cfg(test)]
+mod playlist_tests {
+    use super::*;
+    #[test]
+    fn m3u_relative_and_unicode() {
+        let path = std::env::temp_dir().join(format!("vka-list-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        let song = path.join("Музыка.mp3");
+        let list = path.join("test.m3u8");
+        fs::write(&song, []).unwrap();
+        fs::write(
+            &list,
+            "\u{feff}#EXTM3U\n#EXTINF:3,Song\nМузыка.mp3\nhttps://example.org/a.mp3\nbad.txt",
+        )
+        .unwrap();
+        let items = read(vec![list.clone()]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Музыка");
+        fs::remove_file(song).unwrap();
+        fs::remove_file(list).unwrap();
+        fs::remove_dir(path).unwrap()
+    }
+}
