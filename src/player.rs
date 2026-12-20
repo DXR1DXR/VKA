@@ -14,7 +14,7 @@ use windows::{
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub enum Command {
-    Open(usize, Track, u8),
+    Open(usize, Box<Track>, u8),
     Toggle,
     Seek(f64),
     Volume(u8),
@@ -305,10 +305,10 @@ mod playback_tests {
         let p = Audio::start(0);
         p.send(Command::Open(
             42,
-            Track {
+            Box::new(Track {
                 path: file.to_string_lossy().to_string(),
                 ..Default::default()
-            },
+            }),
             0,
         ));
         let mut ended = false;

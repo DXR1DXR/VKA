@@ -30,6 +30,6 @@ try {
     if ($LASTEXITCODE) { throw 'Tests failed' }
     cargo build --bin vka-setup @flags
     if ($LASTEXITCODE) { throw 'Build vka-setup failed' }
-    Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\release\vka-setup.exe" -Destination 'dist\VKA-0.1-Setup.exe' -Force
-    Get-FileHash 'dist\VKA.exe', 'dist\VKA-0.1-Setup.exe'
+    Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR\release\vka-setup.exe" -Destination 'dist\VKA-0.2.0-Setup.exe' -Force
+    Get-FileHash 'dist\VKA.exe', 'dist\VKA-0.2.0-Setup.exe'
 } finally { Pop-Location }

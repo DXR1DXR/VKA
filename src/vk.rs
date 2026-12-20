@@ -1,6 +1,11 @@
 use crate::library::Track;
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 pub const APP_ID: &str = "2274003";
@@ -674,6 +679,15 @@ fn parse(v: &Value, albums: bool, offset: usize) -> Result<Items, String> {
             continue;
         };
         let title = item["title"].as_str().unwrap_or("Без названия").to_string();
+        let subtitle = if albums {
+            String::new()
+        } else {
+            item["subtitle"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
         let artist = if albums {
             format!("Треков: {}", item["count"].as_u64().unwrap_or(0))
         } else {
@@ -709,6 +723,7 @@ fn parse(v: &Value, albums: bool, offset: usize) -> Result<Items, String> {
         tracks.push(Track {
             path: format!("vk:{owner}_{id}"),
             title,
+            subtitle,
             artist,
             seconds: item["duration"].as_u64().unwrap_or_default(),
             stream,
@@ -747,6 +762,7 @@ fn parse_friends(v: &Value, offset: usize) -> Result<Items, String> {
         tracks.push(Track {
             path: format!("vk:friend_{id}"),
             title: name.clone(),
+            subtitle: String::new(),
             artist: if online {
                 "В сети".into()
             } else {
@@ -847,6 +863,380 @@ pub fn art(url: &str) -> Option<Vec<u8>> {
     crate::library::decode(&bytes)
 }
 
+fn download_agent() -> &'static ureq::Agent {
+    static DL_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    DL_AGENT.get_or_init(|| {
+        ureq::config::Config::builder()
+            .tls_config(
+                TlsConfig::builder()
+                    .provider(TlsProvider::NativeTls)
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .max_redirects(5)
+            .http_status_as_error(true)
+            .timeout_global(Some(std::time::Duration::from_secs(120)))
+            .build()
+            .new_agent()
+    })
+}
+
+fn fetch_bytes(url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    if !cdn(url) {
+        return Err("Недопустимый источник аудио".into());
+    }
+    download_agent()
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| format!("Ошибка загрузки: {e}"))?
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|e| format!("Ошибка чтения потока: {e}"))
+}
+
+fn resolve_m3u_url(base: &str, line: &str) -> Option<String> {
+    let base_url = url::Url::parse(base).ok()?;
+    let resolved = base_url.join(line.trim()).ok()?;
+    let s = resolved.to_string();
+    cdn(&s).then_some(s)
+}
+
+fn parse_attr(line: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        Some(quoted[..end].to_string())
+    } else {
+        let end = rest.find(',').unwrap_or(rest.len());
+        Some(rest[..end].trim().to_string())
+    }
+}
+
+fn parse_hex_iv(hex: &str) -> Option<[u8; 16]> {
+    let s = hex
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| hex.trim().strip_prefix("0X"))
+        .unwrap_or(hex.trim());
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn direct_ext(url_str: &str) -> &'static str {
+    let path = url::Url::parse(url_str)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_default();
+    if path.ends_with(".aac") {
+        "aac"
+    } else if path.ends_with(".m4a") {
+        "m4a"
+    } else if path.ends_with(".flac") {
+        "flac"
+    } else if path.ends_with(".ogg") {
+        "ogg"
+    } else if path.ends_with(".opus") {
+        "opus"
+    } else {
+        "mp3"
+    }
+}
+
+pub fn download_track(track: &Track, dest_dir: &Path) -> Result<PathBuf, String> {
+    if !cdn(&track.stream) {
+        return Err("Нет допустимой ссылки на аудио".into());
+    }
+    fs::create_dir_all(dest_dir).map_err(|e| format!("Не удалось создать папку: {e}"))?;
+    let owner_tag = track
+        .path
+        .strip_prefix("vk:")
+        .unwrap_or(&track.path)
+        .replace(':', "_");
+    let artist_clean = crate::library::sanitize_filename(&track.artist);
+    let title_clean = crate::library::sanitize_filename(&track.title);
+    let stem = format!("{artist_clean} - {title_clean} ({owner_tag})");
+
+    let lower = track.stream.to_ascii_lowercase();
+    if lower.contains(".mpd") {
+        return Err("Сохранение DASH-потоков не поддерживается".into());
+    }
+    if lower.contains(".m3u8") {
+        let dest = dest_dir.join(format!("{stem}.ts"));
+        let tmp = dest_dir.join(format!("{stem}.ts.tmp"));
+        let res = download_hls(&track.stream, &tmp);
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        fs::rename(&tmp, &dest).map_err(|e| format!("Не удалось сохранить файл: {e}"))?;
+        return Ok(dest);
+    }
+
+    let ext = direct_ext(&track.stream);
+    let dest = dest_dir.join(format!("{stem}.{ext}"));
+    let tmp = dest_dir.join(format!("{stem}.{ext}.tmp"));
+    let bytes = fetch_bytes(&track.stream, 128 * 1024 * 1024)?;
+    fs::write(&tmp, bytes).map_err(|e| format!("Не удалось записать файл: {e}"))?;
+    fs::rename(&tmp, &dest).map_err(|e| format!("Не удалось сохранить файл: {e}"))?;
+    Ok(dest)
+}
+
+fn download_hls(playlist_url: &str, out_tmp: &Path) -> Result<(), String> {
+    let mut current_url = playlist_url.to_string();
+    let mut text = String::from_utf8(fetch_bytes(&current_url, 4 * 1024 * 1024)?)
+        .map_err(|_| "Некорректный плейлист HLS".to_string())?;
+
+    // If master playlist, pick first variant stream URL
+    if text.contains("#EXT-X-STREAM-INF") {
+        let mut take_next = false;
+        let mut variant = None;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with("#EXT-X-STREAM-INF") {
+                take_next = true;
+            } else if take_next && !line.is_empty() && !line.starts_with('#') {
+                variant = resolve_m3u_url(&current_url, line);
+                break;
+            }
+        }
+        let v_url = variant.ok_or("Не найден поток в плейлисте HLS")?;
+        current_url = v_url;
+        text = String::from_utf8(fetch_bytes(&current_url, 4 * 1024 * 1024)?)
+            .map_err(|_| "Некорректный вариант HLS".to_string())?;
+    }
+
+    let mut file = fs::File::create(out_tmp).map_err(|e| format!("Ошибка создания файла: {e}"))?;
+    let mut aes_key: Option<[u8; 16]> = None;
+    let mut aes_iv: Option<[u8; 16]> = None;
+    let mut key_cache: Vec<(String, [u8; 16])> = Vec::new();
+    let mut seq: u128 = 0;
+    let mut wrote_any = false;
+
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            seq = rest.trim().parse::<u128>().unwrap_or(0);
+            continue;
+        }
+        if line.starts_with("#EXT-X-KEY:") {
+            let method = parse_attr(line, "METHOD").unwrap_or_else(|| "NONE".into());
+            match method.as_str() {
+                "NONE" => {
+                    aes_key = None;
+                    aes_iv = None;
+                }
+                "AES-128" => {
+                    let uri = parse_attr(line, "URI").ok_or("Нет URI ключа HLS")?;
+                    let key_url =
+                        resolve_m3u_url(&current_url, &uri).ok_or("Недопустимый URL ключа HLS")?;
+                    let k = if let Some((_, cached)) = key_cache.iter().find(|(u, _)| u == &key_url)
+                    {
+                        *cached
+                    } else {
+                        let kb = fetch_bytes(&key_url, 1024)?;
+                        if kb.len() != 16 {
+                            return Err("Неверная длина ключа HLS".into());
+                        }
+                        let mut arr = [0u8; 16];
+                        arr.copy_from_slice(&kb);
+                        key_cache.push((key_url, arr));
+                        arr
+                    };
+                    aes_key = Some(k);
+                    aes_iv = parse_attr(line, "IV").and_then(|s| parse_hex_iv(&s));
+                }
+                other => return Err(format!("Шифрование HLS {other} не поддерживается")),
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let seg_url = resolve_m3u_url(&current_url, line).ok_or("Недопустимый URL сегмента HLS")?;
+        let mut data = fetch_bytes(&seg_url, 32 * 1024 * 1024)?;
+        if let Some(key) = aes_key {
+            let iv = aes_iv.unwrap_or_else(|| seq.to_be_bytes());
+            data = aes128_cbc_decrypt(&key, &iv, &data)?;
+        }
+        file.write_all(&data)
+            .map_err(|e| format!("Ошибка записи сегмента: {e}"))?;
+        wrote_any = true;
+        seq += 1;
+    }
+
+    if !wrote_any {
+        return Err("Плейлист HLS пуст".into());
+    }
+    Ok(())
+}
+
+// Pure-Rust AES-128-CBC decryption for HLS AES-128 segments (FIPS 197)
+const SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+];
+
+const INV_SBOX: [u8; 256] = [
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+];
+
+const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+fn gmul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
+    let mut rk = [[0u8; 16]; 11];
+    rk[0] = *key;
+    for r in 1..=10 {
+        let prev = rk[r - 1];
+        let mut t = [prev[13], prev[14], prev[15], prev[12]];
+        for b in &mut t {
+            *b = SBOX[*b as usize];
+        }
+        t[0] ^= RCON[r - 1];
+        let mut cur = [0u8; 16];
+        for i in 0..4 {
+            cur[i] = prev[i] ^ t[i];
+        }
+        for i in 4..16 {
+            cur[i] = prev[i] ^ cur[i - 4];
+        }
+        rk[r] = cur;
+    }
+    rk
+}
+
+fn aes128_decrypt_block(rk: &[[u8; 16]; 11], block: &[u8; 16]) -> [u8; 16] {
+    let mut s = *block;
+    for i in 0..16 {
+        s[i] ^= rk[10][i];
+    }
+    for r in (1..=9).rev() {
+        // InvShiftRows
+        let t = s;
+        s[1] = t[13];
+        s[5] = t[1];
+        s[9] = t[5];
+        s[13] = t[9];
+        s[2] = t[10];
+        s[6] = t[14];
+        s[10] = t[2];
+        s[14] = t[6];
+        s[3] = t[7];
+        s[7] = t[11];
+        s[11] = t[15];
+        s[15] = t[3];
+        // InvSubBytes + AddRoundKey
+        for i in 0..16 {
+            s[i] = INV_SBOX[s[i] as usize] ^ rk[r][i];
+        }
+        // InvMixColumns
+        for col in 0..4 {
+            let i = col * 4;
+            let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+            s[i] = gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9);
+            s[i + 1] = gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13);
+            s[i + 2] = gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11);
+            s[i + 3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14);
+        }
+    }
+    let t = s;
+    s[1] = t[13];
+    s[5] = t[1];
+    s[9] = t[5];
+    s[13] = t[9];
+    s[2] = t[10];
+    s[6] = t[14];
+    s[10] = t[2];
+    s[14] = t[6];
+    s[3] = t[7];
+    s[7] = t[11];
+    s[11] = t[15];
+    s[15] = t[3];
+    for i in 0..16 {
+        s[i] = INV_SBOX[s[i] as usize] ^ rk[0][i];
+    }
+    s
+}
+
+fn aes128_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() || !data.len().is_multiple_of(16) {
+        return Err("Некорректный размер зашифрованного сегмента".into());
+    }
+    let rk = aes128_expand_key(key);
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = *iv;
+    for block in data.as_chunks::<16>().0 {
+        let dec = aes128_decrypt_block(&rk, block);
+        for i in 0..16 {
+            out.push(dec[i] ^ prev[i]);
+        }
+        prev = *block;
+    }
+    if let Some(&pad) = out.last() {
+        let n = pad as usize;
+        if (1..=16).contains(&n) && out.len() >= n && out[out.len() - n..].iter().all(|&b| b == pad)
+        {
+            out.truncate(out.len() - n);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,6 +1274,44 @@ mod tests {
         );
         let fallback = json!({"url": "https://psv4.vkuseraudio.net/a.mp3"});
         assert_eq!(pick_stream(&fallback), "https://psv4.vkuseraudio.net/a.mp3");
+    }
+
+    #[test]
+    fn subtitle_parsing() {
+        let ok = json!({
+            "count": 2,
+            "items": [
+                {"owner_id": 1, "id": 10, "title": "Track", "subtitle": " slowed ", "artist": "Artist", "url": "https://psv4.vkuseraudio.net/a.mp3"},
+                {"owner_id": 1, "id": 11, "title": "Plain", "artist": "Artist", "url": "https://psv4.vkuseraudio.net/b.mp3"}
+            ]
+        });
+        let parsed = parse(&ok, false, 0).unwrap();
+        assert_eq!(parsed.tracks[0].subtitle, "slowed");
+        assert_eq!(parsed.tracks[1].subtitle, "");
+        assert_eq!(parsed.tracks[0].label(), "Artist — Track (slowed)");
+        assert_eq!(parsed.tracks[1].label(), "Artist — Plain");
+    }
+
+    #[test]
+    fn aes128_fips_vector() {
+        // FIPS 197 Appendix B test vector
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let pt: [u8; 16] = [
+            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
+            0x07, 0x34,
+        ];
+        let ct: [u8; 16] = [
+            0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a,
+            0x0b, 0x32,
+        ];
+        let rk = aes128_expand_key(&key);
+        assert_eq!(aes128_decrypt_block(&rk, &ct), pt);
+        let iv = [0u8; 16];
+        let dec = aes128_cbc_decrypt(&key, &iv, &ct).unwrap();
+        assert_eq!(dec, pt);
     }
 
     #[test]

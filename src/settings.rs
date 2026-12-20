@@ -98,6 +98,8 @@ pub struct Settings {
     pub seek_step_secs: u32,
     pub highlight_played: bool,
     pub restore_last_track: bool,
+    pub auto_save_tracks: bool,
+    pub auto_update: bool,
     pub device_id: String,
 }
 
@@ -111,6 +113,8 @@ impl Default for Settings {
             seek_step_secs: 5,
             highlight_played: true,
             restore_last_track: true,
+            auto_save_tracks: false,
+            auto_update: true,
             device_id: String::new(),
         }
     }
@@ -198,15 +202,21 @@ mod tests {
         assert!(!s.compact_rows);
         assert!(!s.hide_to_tray_on_close);
         assert!(!s.autostart);
+        assert!(!s.auto_save_tracks);
+        assert!(s.auto_update);
         s.theme = Theme::Paper;
         s.seek_step_secs = 15;
         s.compact_rows = true;
+        s.auto_save_tracks = true;
+        s.auto_update = false;
         s.device_id = generate_device_id();
         let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.theme, Theme::Paper);
         assert_eq!(back.seek_step_secs, 15);
         assert!(back.compact_rows);
+        assert!(back.auto_save_tracks);
+        assert!(!back.auto_update);
         assert_eq!(back.device_id.len(), 16);
         assert!(back.device_id.chars().all(|c| c.is_ascii_hexdigit()));
     }

@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PAYLOAD: &[u8] = include_bytes!("../dist/VKA.exe");
-const VERSION: &str = "0.1";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PUBLISHER: &str = "Alexei Kolobanov";
 const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\VKA";
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -157,32 +157,54 @@ fn main() {
         run_uninstall();
         return;
     }
+    let silent = env::args().any(|a| a.eq_ignore_ascii_case("--silent"));
 
     let dir = install_dir();
-    let prompt = format!(
-        "Установить VKA {VERSION}?\n\nПапка: {}\nБудут созданы ярлыки на рабочем столе и в меню «Пуск» (поиск Windows).",
-        dir.to_string_lossy()
-    );
-    if msgbox(&prompt, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK {
-        return;
+    if !silent {
+        let prompt = format!(
+            "Установить VKA {VERSION}?\n\nПапка: {}\nБудут созданы ярлыки на рабочем столе и в меню «Пуск» (поиск Windows).",
+            dir.to_string_lossy()
+        );
+        if msgbox(&prompt, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK {
+            return;
+        }
     }
 
     stop_running();
 
     if let Err(e) = fs::create_dir_all(&dir) {
-        msgbox(
-            &format!("Не удалось создать папку установки:\n{e}"),
-            MB_OK | MB_ICONERROR,
-        );
+        if !silent {
+            msgbox(
+                &format!("Не удалось создать папку установки:\n{e}"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
         return;
     }
 
     let exe_path = dir.join("VKA.exe");
-    if let Err(e) = fs::write(&exe_path, PAYLOAD) {
-        msgbox(
-            &format!("Не удалось скопировать VKA.exe:\n{e}"),
-            MB_OK | MB_ICONERROR,
-        );
+    let mut write_err = None;
+    for attempt in 0..12 {
+        match fs::write(&exe_path, PAYLOAD) {
+            Ok(()) => {
+                write_err = None;
+                break;
+            }
+            Err(e) => {
+                write_err = Some(e);
+                if attempt + 1 < 12 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    if let Some(e) = write_err {
+        if !silent {
+            msgbox(
+                &format!("Не удалось скопировать VKA.exe:\n{e}"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
         return;
     }
 
@@ -196,12 +218,16 @@ fn main() {
     let shortcuts_ok = create_shortcuts(&exe_path, &dir);
     register_uninstall(&exe_path, &uninst_path, &dir);
 
-    let done_text = if shortcuts_ok {
-        format!("VKA {VERSION} установлен!\n\nЗапустить сейчас?")
-    } else {
-        format!("VKA {VERSION} установлен, но не удалось создать ярлыки.\n\nЗапустить сейчас?")
-    };
-    if msgbox(&done_text, MB_YESNO | MB_ICONINFORMATION) == IDYES {
+    if silent {
         let _ = Command::new(&exe_path).current_dir(&dir).spawn();
+    } else {
+        let done_text = if shortcuts_ok {
+            format!("VKA {VERSION} установлен!\n\nЗапустить сейчас?")
+        } else {
+            format!("VKA {VERSION} установлен, но не удалось создать ярлыки.\n\nЗапустить сейчас?")
+        };
+        if msgbox(&done_text, MB_YESNO | MB_ICONINFORMATION) == IDYES {
+            let _ = Command::new(&exe_path).current_dir(&dir).spawn();
+        }
     }
 }

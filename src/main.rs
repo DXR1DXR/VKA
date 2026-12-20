@@ -7,6 +7,7 @@ mod qr;
 mod queue;
 mod settings;
 mod ui;
+mod updater;
 mod vk;
 use app::{Action, App, Page};
 use player::Command;
@@ -255,6 +256,7 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
                     a.w = (r.right as f64 / a.scale).ceil() as i32;
                     a.h = (r.bottom as f64 / a.scale).ceil() as i32;
                     a.offset = a.offset.min(a.shown.len().saturating_sub(a.rows()));
+                    a.maybe_lazy_load();
                 }
                 auth::layout(a);
                 a.pictures();
@@ -380,6 +382,7 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
                     } else {
                         (a.offset + 3).min(a.shown.len().saturating_sub(a.rows()))
                     };
+                    a.maybe_lazy_load();
                     a.pictures();
                 }
             });
@@ -620,6 +623,9 @@ fn main() {
             auth::layout(a);
             if a.account.is_none() && a.page.is_vk() && !a.busy {
                 a.maybe_auto_qr();
+            }
+            if a.settings.auto_update {
+                a.check_updates(false);
             }
         });
         UpdateWindow(h);

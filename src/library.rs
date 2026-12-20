@@ -1,7 +1,7 @@
 use lofty::{prelude::*, probe::Probe};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -10,6 +10,8 @@ use std::{
 pub struct Track {
     pub path: String,
     pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
     pub artist: String,
     pub seconds: u64,
     #[serde(skip)]
@@ -24,7 +26,11 @@ impl Track {
         self.path.starts_with("vk:")
     }
     pub fn label(&self) -> String {
-        format!("{} — {}", self.artist, self.title)
+        if self.subtitle.trim().is_empty() {
+            format!("{} — {}", self.artist, self.title)
+        } else {
+            format!("{} — {} ({})", self.artist, self.title, self.subtitle)
+        }
     }
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -32,6 +38,7 @@ impl Track {
 pub struct Library {
     pub tracks: Vec<Track>,
     pub liked: HashSet<String>,
+    pub saved_cache: HashMap<String, String>,
     pub volume: Option<u8>,
     pub last: String,
 }
@@ -40,6 +47,29 @@ pub fn home() -> PathBuf {
         .map(PathBuf::from)
         .expect("LOCALAPPDATA")
         .join("VKA")
+}
+pub fn saved_dir() -> PathBuf {
+    home().join("saved")
+}
+pub fn sanitize_filename(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    let capped: String = trimmed.chars().take(100).collect();
+    let final_s = capped.trim().trim_end_matches(['.', ' ']);
+    if final_s.is_empty() {
+        "track".to_string()
+    } else {
+        final_s.to_string()
+    }
 }
 impl Library {
     pub fn load() -> io::Result<Self> {
@@ -112,7 +142,7 @@ pub fn read(paths: Vec<PathBuf>) -> Vec<Track> {
         .filter(|p| {
             matches!(
                 ext(p).as_str(),
-                "mp3" | "aac" | "m4a" | "flac" | "wav" | "wma" | "ogg" | "opus"
+                "mp3" | "aac" | "m4a" | "flac" | "wav" | "wma" | "ogg" | "opus" | "ts"
             ) && p.is_file()
         })
         .map(|p| {
@@ -196,6 +226,18 @@ mod tests {
         assert!(l.select(true, "").is_empty());
         l.liked.insert(t.path);
         assert_eq!(l.select(true, "лУна"), [0]);
+    }
+    #[test]
+    fn sanitize_filename_works() {
+        assert_eq!(sanitize_filename("Artist: A/B*C?"), "Artist_ A_B_C_");
+        assert_eq!(sanitize_filename("  ...  "), "track");
+        assert_eq!(
+            sanitize_filename("Normal Name (slowed)"),
+            "Normal Name (slowed)"
+        );
+        assert_eq!(sanitize_filename("trailing...  "), "trailing");
+        let long = "a".repeat(150);
+        assert_eq!(sanitize_filename(&long).len(), 100);
     }
     #[test]
     fn stream_is_private() {

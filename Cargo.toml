@@ -1,8 +1,11 @@
 [package]
 name = "vka"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "VKA (VKAudio) desktop player for Windows"
+license = "MIT"
+repository = "https://github.com/DXR1DXR/VKA"
+keywords = ["vk", "vkontakte", "music", "audio", "player"]
 
 [[bin]]
 name = "vka"

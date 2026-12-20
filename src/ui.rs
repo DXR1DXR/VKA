@@ -306,6 +306,82 @@ impl Canvas {
         self.label(s, x, y, w, h, size, c, weight, DT_RIGHT, false);
     }
 
+    fn text_width(&self, s: &str, size: i32, weight: i32) -> i32 {
+        if s.is_empty() {
+            return 0;
+        }
+        unsafe {
+            let name = wide("Segoe UI");
+            let fsize = (size as f64 * self.scale).round().max(8.0) as i32;
+            let f = CreateFontW(
+                -fsize,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                name.as_ptr(),
+            );
+            let old = SelectObject(self.dc, f);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let text = wide(s);
+            DrawTextW(
+                self.dc,
+                text.as_ptr(),
+                -1,
+                &mut rect,
+                DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+            );
+            SelectObject(self.dc, old);
+            DeleteObject(f);
+            ((rect.right - rect.left) as f64 / self.scale).ceil() as i32
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn title_with_subtitle(
+        &self,
+        title: &str,
+        subtitle: &str,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        size: i32,
+        title_c: u32,
+        weight: i32,
+    ) {
+        let sub = subtitle.trim();
+        if sub.is_empty() {
+            self.text(title, x, y, w, h, size, title_c, weight);
+            return;
+        }
+        let gap = 6;
+        let max_sub_w = (w * 2 / 5).max(40);
+        let sub_w = self.text_width(sub, size - 1, 400).min(max_sub_w);
+        let title_w = self.text_width(title, size, weight);
+        let avail_title_w = (w - sub_w - gap).max(48);
+        let draw_title_w = title_w.min(avail_title_w);
+        self.text(title, x, y, draw_title_w, h, size, title_c, weight);
+        let sub_x = x + draw_title_w + gap;
+        let rem_w = (x + w - sub_x).max(0);
+        if rem_w > 12 {
+            self.text(sub, sub_x, y, rem_w, h, size - 1, self.p.muted, 400);
+        }
+    }
+
     fn text_wrap(&self, s: &str, x: i32, y: i32, w: i32, h: i32, size: i32, c: u32, weight: i32) {
         unsafe {
             let name = wide("Segoe UI");
@@ -1278,7 +1354,7 @@ impl Canvas {
         y += 172;
 
         y = self.section_heading("ВОСПРОИЗВЕДЕНИЕ И ПОВЕДЕНИЕ", left, y);
-        self.box_framed(left, y, card_w, 196, 10, self.p.surface, self.p.border);
+        self.box_framed(left, y, card_w, 288, 10, self.p.surface, self.p.border);
         self.text(
             "Шаг перемотки стрелками",
             left + 18,
@@ -1326,49 +1402,75 @@ impl Canvas {
             a.settings.restore_last_track,
             Action::ToggleRestoreLast,
         );
-        y += 216;
+        self.hline(left + 18, y + 194, card_w - 36, self.p.border_soft);
+        self.settings_toggle_row(
+            left,
+            y + 196,
+            card_w,
+            "Автосохранение треков в медиатеку",
+            a.settings.auto_save_tracks,
+            Action::ToggleAutoSave,
+        );
+        self.hline(left + 18, y + 240, card_w - 36, self.p.border_soft);
+        self.settings_toggle_row(
+            left,
+            y + 242,
+            card_w,
+            "Автопроверка и установка обновлений",
+            a.settings.auto_update,
+            Action::ToggleAutoUpdate,
+        );
+        y += 308;
 
         y = self.section_heading("ДАННЫЕ И О ПРОГРАММЕ", left, y);
         self.box_framed(left, y, card_w, 72, 10, self.p.surface, self.p.border);
+        let about = format!("VKA {}  ·  Rust / Win32 / GDI", env!("CARGO_PKG_VERSION"));
+        self.text(&about, left + 18, y + 15, 300, 22, 14, self.p.text, 600);
+        let info_line = if !a.update_status.is_empty() {
+            &a.update_status
+        } else if !a.status.is_empty() {
+            &a.status
+        } else {
+            "Без браузера и WebView. Данные: %LOCALAPPDATA%\\VKA."
+        };
         self.text(
-            "VKA 0.1  ·  Rust / Win32 / GDI",
-            left + 18,
-            y + 15,
-            320,
-            22,
-            14,
-            self.p.text,
-            600,
-        );
-        self.text(
-            if a.status.is_empty() {
-                "Без браузера и WebView. Настройки хранятся в %LOCALAPPDATA%\\VKA."
-            } else {
-                &a.status
-            },
+            info_line,
             left + 18,
             y + 38,
-            card_w - 290,
+            (card_w - 374).max(160),
             18,
             12,
             self.p.muted,
             400,
         );
         self.btn(
+            Action::CheckUpdates,
+            if a.update_busy {
+                "Проверка…"
+            } else {
+                "Обновления"
+            },
+            left + card_w - 352,
+            y + 20,
+            106,
+            32,
+            false,
+        );
+        self.btn(
             Action::ClearCache,
             "Очистить кэш",
-            left + card_w - 252,
+            left + card_w - 240,
             y + 20,
-            114,
+            110,
             32,
             false,
         );
         self.btn(
             Action::OpenDataFolder,
             "Папка данных",
-            left + card_w - 130,
+            left + card_w - 124,
             y + 20,
-            114,
+            108,
             32,
             false,
         );
@@ -1529,11 +1631,15 @@ impl Canvas {
                 self.photo(b, ax, ay, art_sz);
             } else if selected && a.playing {
                 self.fill(ax, ay, art_sz, art_sz, 6, self.p.surface_hi);
-                let bx = ax + art_sz / 2 - 6;
-                let base = ay + art_sz / 2 + 6;
-                self.fill(bx, base - 9, 3, 9, 1, self.p.accent);
-                self.fill(bx + 5, base - 13, 3, 13, 1, self.p.accent);
-                self.fill(bx + 10, base - 6, 3, 6, 1, self.p.accent);
+                if hot {
+                    self.icon("\u{e769}", ax, ay, art_sz, 13, self.p.text);
+                } else {
+                    let bx = ax + art_sz / 2 - 6;
+                    let base = ay + art_sz / 2 + 6;
+                    self.fill(bx, base - 9, 3, 9, 1, self.p.accent);
+                    self.fill(bx + 5, base - 13, 3, 13, 1, self.p.accent);
+                    self.fill(bx + 10, base - 6, 3, 6, 1, self.p.accent);
+                }
             } else if selected || hot {
                 self.fill(ax, ay, art_sz, art_sz, 6, self.p.surface_hi);
                 self.icon("\u{e768}", ax, ay, art_sz, 13, self.p.text);
@@ -1569,8 +1675,9 @@ impl Canvas {
                 self.p.text
             };
             let title_y = y + (rh - 4 - 36) / 2;
-            self.text(
+            self.title_with_subtitle(
                 &t.title,
+                &t.subtitle,
                 text_x,
                 title_y,
                 text_w,
@@ -1660,12 +1767,6 @@ impl Canvas {
             }
         }
 
-        if a.more && a.page.is_vk() {
-            let by = a.h - DECK_H - 38;
-            let bx = SIDEBAR_W + (a.w - SIDEBAR_W - 156) / 2;
-            self.btn(Action::More, "Загрузить ещё", bx, by, 156, 30, false);
-        }
-
         if a.shown.len() > a.rows() {
             let track_y = a.top() + 4;
             let total_h = (a.rows() as i32 * rh).max(40);
@@ -1711,8 +1812,9 @@ impl Canvas {
         let t = a.track();
         let (bar_x, bar_w) = a.seek_bar_rect();
         let info_w = (bar_x - 165).max(80);
-        self.text(
+        self.title_with_subtitle(
             t.map(|t| t.title.as_str()).unwrap_or("Ничего не играет"),
+            t.map(|t| t.subtitle.as_str()).unwrap_or(""),
             86,
             y + 24,
             info_w,

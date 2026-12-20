@@ -103,7 +103,6 @@ pub enum Action {
     BackToMethods,
     Remember,
     Logout,
-    More,
     PlayAll,
     Refresh,
     Export,
@@ -114,6 +113,9 @@ pub enum Action {
     CycleSeekStep,
     ToggleHighlightPlayed,
     ToggleRestoreLast,
+    ToggleAutoSave,
+    ToggleAutoUpdate,
+    CheckUpdates,
     OpenDataFolder,
     ClearCache,
 }
@@ -140,6 +142,9 @@ enum Reply {
     List(u64, vk::Section, usize, Result<vk::Items, String>),
     Added(String, Result<(), String>),
     Picture(String, Option<Vec<u8>>),
+    TrackSaved(String, Track, Result<PathBuf, String>),
+    UpdateCheck(bool, Result<Option<updater::ReleaseInfo>, String>),
+    UpdateReady(Result<(), String>),
 }
 
 pub struct App {
@@ -191,6 +196,9 @@ pub struct App {
     pub force_exit: bool,
     pub played: HashSet<String>,
     pub added_vk: HashSet<String>,
+    saving: HashSet<String>,
+    pub update_busy: bool,
+    pub update_status: String,
     generation: usize,
     playlist: Vec<usize>,
     pub api: Vec<Track>,
@@ -262,6 +270,9 @@ impl App {
             force_exit: false,
             played: HashSet::new(),
             added_vk: HashSet::new(),
+            saving: HashSet::new(),
+            update_busy: false,
+            update_status: String::new(),
             generation: 0,
             playlist: vec![],
             api: vec![],
@@ -296,12 +307,7 @@ impl App {
     }
 
     pub fn rows(&self) -> usize {
-        let bottom_pad = if self.more && self.page.is_vk() {
-            44
-        } else {
-            10
-        };
-        ((self.h - self.top() - auth::DECK_H - bottom_pad) / self.row_h()).max(1) as usize
+        ((self.h - self.top() - auth::DECK_H - 10) / self.row_h()).max(1) as usize
     }
 
     pub fn visible_tracks(&self) -> &[Track] {
@@ -322,7 +328,36 @@ impl App {
     }
 
     pub fn settings_max_scroll(&self) -> i32 {
-        (812 - (self.h - auth::DECK_H)).max(0)
+        (904 - (self.h - auth::DECK_H)).max(0)
+    }
+
+    pub fn maybe_lazy_load(&mut self) {
+        if !self.page.is_vk() || self.account.is_none() || !self.more || self.busy {
+            return;
+        }
+        if self.page != Page::VkSearch && !self.query.trim().is_empty() {
+            return;
+        }
+        if self.offset + self.rows() + 8 >= self.shown.len() {
+            self.load(self.section.clone(), true);
+        }
+    }
+
+    pub fn check_updates(&mut self, manual: bool) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        if manual {
+            self.update_status = "Проверяю обновления…".into();
+        }
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let res = updater::check_latest();
+            let _ = tx.send(Reply::UpdateCheck(manual, res));
+            post(h as _, BATCH, 0, 0);
+        });
     }
 
     pub fn filter(&mut self) {
@@ -898,6 +933,81 @@ impl App {
                     self.busy = false;
                     self.status = e;
                 }
+                Reply::TrackSaved(vk_path, orig, res) => {
+                    self.saving.remove(&vk_path);
+                    match res {
+                        Ok(local_path) => {
+                            let local_str = local_path.to_string_lossy().to_string();
+                            self.library.saved_cache.insert(vk_path, local_str.clone());
+                            self.library.add(vec![Track {
+                                path: local_str,
+                                title: orig.title,
+                                subtitle: orig.subtitle,
+                                artist: orig.artist,
+                                seconds: orig.seconds,
+                                stream: String::new(),
+                                art: String::new(),
+                                album: None,
+                            }]);
+                            self.save();
+                            if matches!(self.page, Page::Local | Page::Liked) {
+                                let prev = self.offset;
+                                self.filter();
+                                self.offset =
+                                    prev.min(self.shown.len().saturating_sub(self.rows()));
+                            }
+                            self.status = "Трек сохранён в медиатеку".into();
+                        }
+                        Err(e) => {
+                            self.status = format!("Автосохранение: {e}");
+                        }
+                    }
+                }
+                Reply::UpdateCheck(manual, res) => match res {
+                    Ok(Some(info)) => {
+                        self.update_status =
+                            format!("Найдено обновление {} — скачиваю…", info.version);
+                        if self.settings.auto_update || manual {
+                            let tx = self.sender.clone();
+                            let h = self.hwnd as usize;
+                            std::thread::spawn(move || {
+                                let install_res = updater::download_and_install(&info);
+                                let _ = tx.send(Reply::UpdateReady(install_res));
+                                post(h as _, BATCH, 0, 0);
+                            });
+                        } else {
+                            self.update_busy = false;
+                        }
+                    }
+                    Ok(None) => {
+                        self.update_busy = false;
+                        if manual {
+                            self.update_status = format!(
+                                "Установлена актуальная версия ({})",
+                                updater::CURRENT_VERSION
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.update_busy = false;
+                        if manual {
+                            self.update_status = e;
+                        }
+                    }
+                },
+                Reply::UpdateReady(res) => {
+                    self.update_busy = false;
+                    match res {
+                        Ok(()) => {
+                            self.update_status = "Перезапуск для установки обновления…".into();
+                            self.force_exit = true;
+                            post(self.hwnd, WM_CLOSE, 0, 0);
+                        }
+                        Err(e) => {
+                            self.update_status = e;
+                        }
+                    }
+                }
                 Reply::List(gen, _, _, _) if gen != self.load_gen => {}
                 Reply::List(_, _, _, Err(e)) => {
                     self.busy = false;
@@ -905,12 +1015,13 @@ impl App {
                 }
                 Reply::List(_, section, offset, Ok(data)) => {
                     self.busy = false;
+                    let prev_offset = self.offset;
                     if offset == 0 {
                         self.api.clear();
                         self.offset = 0;
                     }
                     self.section = section.clone();
-                    self.more = data.more;
+                    self.more = data.more && !(offset > 0 && data.tracks.is_empty());
                     self.api.extend(data.tracks);
                     if let Some(key) = Self::cache_key(&section) {
                         self.cache.insert(key, (self.api.clone(), self.more));
@@ -926,6 +1037,10 @@ impl App {
                     };
                     if self.page.is_vk() {
                         self.filter();
+                        if offset > 0 {
+                            self.offset =
+                                prev_offset.min(self.shown.len().saturating_sub(self.rows()));
+                        }
                     }
                 }
                 Reply::Local(list) => {
@@ -996,20 +1111,45 @@ impl App {
         self.duration = t.seconds as f64;
         self.cover = None;
         self.status.clear();
+        let mut open_track = t.clone();
         if self.from_api {
-            if t.stream.is_empty() {
+            if let Some(local_path) = self.library.saved_cache.get(&t.path).cloned() {
+                if std::path::Path::new(&local_path).is_file() {
+                    open_track.path = local_path;
+                    open_track.stream.clear();
+                } else {
+                    self.library.saved_cache.remove(&t.path);
+                }
+            }
+            if open_track.remote() && t.stream.is_empty() {
                 self.stop();
                 self.status = "VK не выдал ссылку на трек".into();
                 return;
             }
             self.cover = self.images.get(&t.art).filter(|b| !b.is_empty()).cloned();
+            if open_track.remote()
+                && self.settings.auto_save_tracks
+                && !t.stream.is_empty()
+                && self.saving.insert(t.path.clone())
+            {
+                let orig = t.clone();
+                let vk_path = t.path.clone();
+                let dest_dir = library::saved_dir();
+                let tx = self.sender.clone();
+                let h = self.hwnd as usize;
+                std::thread::spawn(move || {
+                    let res = vk::download_track(&orig, &dest_dir);
+                    let _ = tx.send(Reply::TrackSaved(vk_path, orig, res));
+                    post(h as _, BATCH, 0, 0);
+                });
+            }
         }
         if !self.from_api {
             self.library.last = t.path.clone();
         }
         self.generation += 1;
         self.audio
-            .send(Command::Open(self.generation, t, self.volume));
+            .send(Command::Open(self.generation, Box::new(open_track), self.volume));
     }
 
     fn step(&mut self, back: bool, automatic: bool) {
@@ -1188,6 +1328,10 @@ impl App {
             self.load(album, false);
             return;
         }
+        if self.selected(i) {
+            self.audio.send(Command::Toggle);
+            return;
+        }
         if t.remote() && t.stream.is_empty() {
             self.status = "У этой записи нет доступного потока".into();
             return;
@@ -1245,6 +1389,7 @@ impl App {
                     let total_h = (self.rows() as i32 * self.row_h()).max(40);
                     let r = ((y - top) as f64 / total_h as f64).clamp(0.0, 1.0);
                     self.offset = (r * max_off as f64).round() as usize;
+                    self.maybe_lazy_load();
                     self.pictures();
                 }
             }
@@ -1367,7 +1512,6 @@ impl App {
                 }
             }
             Refresh => self.load(self.section.clone(), false),
-            More => self.load(self.section.clone(), true),
             PlayAll => {
                 if let Some(i) = self.shown.iter().copied().find(|&i| {
                     self.visible_tracks()
@@ -1518,6 +1662,15 @@ impl App {
                 self.settings.restore_last_track = !self.settings.restore_last_track;
                 let _ = self.settings.save();
             }
+            ToggleAutoSave => {
+                self.settings.auto_save_tracks = !self.settings.auto_save_tracks;
+                let _ = self.settings.save();
+            }
+            ToggleAutoUpdate => {
+                self.settings.auto_update = !self.settings.auto_update;
+                let _ = self.settings.save();
+            }
+            CheckUpdates => self.check_updates(true),
             OpenDataFolder => settings::open_data_folder(),
             ClearCache => {
                 self.images.clear();
