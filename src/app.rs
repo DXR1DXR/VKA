@@ -140,6 +140,7 @@ enum Reply {
         bool,
     ),
     List(u64, vk::Section, usize, Result<vk::Items, String>),
+    QueueList(u64, vk::Section, usize, Result<vk::Items, String>),
     Added(String, Result<(), String>),
     Picture(String, Option<Vec<u8>>),
     TrackSaved(String, Track, Result<PathBuf, String>),
@@ -169,6 +170,11 @@ pub struct App {
     pub images: HashMap<String, Vec<u8>>,
     requests: HashSet<String>,
     active: Vec<Track>,
+    active_section: Option<vk::Section>,
+    active_more: bool,
+    active_gen: u64,
+    active_loading: bool,
+    pending_auto_next: bool,
     pub library: Library,
     pub shown: Vec<usize>,
     pub query: String,
@@ -239,6 +245,11 @@ impl App {
             images: Default::default(),
             requests: Default::default(),
             active: vec![],
+            active_section: None,
+            active_more: false,
+            active_gen: 0,
+            active_loading: false,
+            pending_auto_next: false,
             library,
             shown: vec![],
             query: String::new(),
@@ -1012,6 +1023,13 @@ impl App {
                 Reply::List(_, _, _, Err(e)) => {
                     self.busy = false;
                     self.status = e;
+                    if self.pending_auto_next {
+                        self.pending_auto_next = false;
+                        self.playing = false;
+                        self.pos = 0.0;
+                        self.audio.send(Command::Seek(0.0));
+                        self.audio.send(Command::Poll);
+                    }
                 }
                 Reply::List(_, section, offset, Ok(data)) => {
                     self.busy = false;
@@ -1021,7 +1039,12 @@ impl App {
                         self.offset = 0;
                     }
                     self.section = section.clone();
-                    self.more = data.more && !(offset > 0 && data.tracks.is_empty());
+                    let has_more = data.more && !(offset > 0 && data.tracks.is_empty());
+                    self.more = has_more;
+                    if offset > 0 && self.from_api && self.active_section.as_ref() == Some(&section)
+                    {
+                        self.extend_active_queue(offset, &data.tracks, has_more);
+                    }
                     self.api.extend(data.tracks);
                     if let Some(key) = Self::cache_key(&section) {
                         self.cache.insert(key, (self.api.clone(), self.more));
@@ -1041,6 +1064,44 @@ impl App {
                             self.offset =
                                 prev_offset.min(self.shown.len().saturating_sub(self.rows()));
                         }
+                    }
+                    if self.pending_auto_next {
+                        self.finish_pending_auto_next();
+                    }
+                }
+                Reply::QueueList(gen, _, _, _) if gen != self.active_gen => {}
+                Reply::QueueList(_, _, _, Err(e)) => {
+                    self.active_loading = false;
+                    if self.pending_auto_next {
+                        self.pending_auto_next = false;
+                        self.playing = false;
+                        self.pos = 0.0;
+                        self.status = e;
+                        self.audio.send(Command::Seek(0.0));
+                        self.audio.send(Command::Poll);
+                    }
+                }
+                Reply::QueueList(_, section, offset, Ok(data)) => {
+                    self.active_loading = false;
+                    let has_more = data.more && !(offset > 0 && data.tracks.is_empty());
+                    self.extend_active_queue(offset, &data.tracks, has_more);
+                    if let Some(key) = Self::cache_key(&section) {
+                        if let Some((cached_tracks, cached_more)) = self.cache.get_mut(&key) {
+                            if cached_tracks.len() == offset {
+                                cached_tracks.extend(data.tracks.iter().cloned());
+                                *cached_more = has_more;
+                            }
+                        }
+                    }
+                    if self.page.is_vk() && self.section == section && self.api.len() == offset {
+                        let prev_offset = self.offset;
+                        self.api.extend(data.tracks);
+                        self.more = has_more;
+                        self.filter();
+                        self.offset = prev_offset.min(self.shown.len().saturating_sub(self.rows()));
+                    }
+                    if self.pending_auto_next {
+                        self.finish_pending_auto_next();
                     }
                 }
                 Reply::Local(list) => {
@@ -1080,10 +1141,86 @@ impl App {
         order.set_shuffle(self.order.is_shuffled());
         self.order = order;
         self.from_api = self.page.is_vk();
+        self.active_gen = self.active_gen.wrapping_add(1);
+        self.active_loading = false;
+        self.pending_auto_next = false;
         if self.from_api {
             self.active = self.api.clone();
+            self.active_section = Some(self.section.clone());
+            self.active_more = self.more;
         } else {
             self.active.clear();
+            self.active_section = None;
+            self.active_more = false;
+        }
+    }
+
+    fn extend_active_queue(&mut self, offset: usize, tracks: &[Track], more: bool) {
+        if self.active.len() != offset {
+            return;
+        }
+        let base = self.active.len();
+        self.active.extend(tracks.iter().cloned());
+        let added: Vec<usize> = tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.album.is_none() && (!t.remote() || !t.stream.is_empty()))
+            .map(|(idx, _)| base + idx)
+            .collect();
+        let added_count = added.len();
+        self.playlist.extend(added);
+        self.order.extend(added_count);
+        self.active_more = more && !tracks.is_empty();
+    }
+
+    fn maybe_prefetch_queue(&mut self) {
+        if !self.from_api || !self.active_more || self.active_loading {
+            return;
+        }
+        let Some(section) = self.active_section.clone() else {
+            return;
+        };
+        let Some(account) = self.account.clone() else {
+            return;
+        };
+        if !self.pending_auto_next && self.order.remaining() > 5 {
+            return;
+        }
+        let same_view = self.page.is_vk()
+            && self.section == section
+            && self.api.len() == self.active.len()
+            && (self.page == Page::VkSearch || self.query.trim().is_empty());
+        if same_view {
+            if !self.busy {
+                self.load(section, true);
+            }
+            return;
+        }
+        self.active_loading = true;
+        let gen = self.active_gen;
+        let offset = self.active.len();
+        let device_id = self.settings.device_id.clone();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let data = vk::fetch(&account, &section, offset, &device_id);
+            let _ = tx.send(Reply::QueueList(gen, section, offset, data));
+            post(h as _, BATCH, 0, 0);
+        });
+    }
+
+    fn finish_pending_auto_next(&mut self) {
+        if let Some(p) = self.order.advance() {
+            self.pending_auto_next = false;
+            self.start(self.playlist[p]);
+        } else if self.active_more && self.account.is_some() {
+            self.maybe_prefetch_queue();
+        } else {
+            self.pending_auto_next = false;
+            self.playing = false;
+            self.pos = 0.0;
+            self.audio.send(Command::Seek(0.0));
+            self.audio.send(Command::Poll);
         }
     }
 
@@ -1099,9 +1236,15 @@ impl App {
         self.order = PlayQueue::new(0, 1);
         self.from_api = false;
         self.active.clear();
+        self.active_section = None;
+        self.active_more = false;
+        self.active_gen = self.active_gen.wrapping_add(1);
+        self.active_loading = false;
+        self.pending_auto_next = false;
     }
 
     fn start(&mut self, index: usize) {
+        self.pending_auto_next = false;
         self.now = Some(index);
         let Some(t) = self.track().cloned() else {
             self.stop();
@@ -1148,8 +1291,12 @@ impl App {
             self.library.last = t.path.clone();
         }
         self.generation += 1;
-        self.audio
-            .send(Command::Open(self.generation, Box::new(open_track), self.volume));
+        self.audio.send(Command::Open(
+            self.generation,
+            Box::new(open_track),
+            self.volume,
+        ));
+        self.maybe_prefetch_queue();
     }
 
     fn step(&mut self, back: bool, automatic: bool) {
@@ -1171,6 +1318,10 @@ impl App {
         self.order.set_repeat(repeat);
         if let Some(p) = next {
             self.start(self.playlist[p]);
+        } else if !back && self.from_api && self.active_more && self.account.is_some() {
+            self.pending_auto_next = true;
+            self.status = "Загрузка следующих треков…".into();
+            self.maybe_prefetch_queue();
         } else if automatic {
             self.playing = false;
             self.pos = 0.0;

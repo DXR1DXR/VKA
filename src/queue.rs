@@ -41,6 +41,32 @@ impl PlayQueue {
         self.order.len()
     }
 
+    pub fn remaining(&self) -> usize {
+        if self.order.is_empty() {
+            0
+        } else {
+            self.order.len().saturating_sub(self.pos + 1)
+        }
+    }
+
+    pub fn extend(&mut self, added: usize) {
+        if added == 0 {
+            return;
+        }
+        let start = self.order.len();
+        let end = start + added;
+        self.order.extend(start..end);
+        if self.shuffle {
+            let from = (self.pos + 1).min(end);
+            if end - from > 1 {
+                for i in (from + 1..end).rev() {
+                    let j = from + (self.next_u64() as usize) % (i - from + 1);
+                    self.order.swap(i, j);
+                }
+            }
+        }
+    }
+
     pub fn repeat(&self) -> RepeatMode {
         self.repeat
     }
@@ -239,6 +265,47 @@ mod tests {
             let prev = q.current().unwrap();
             let next = q.advance().unwrap();
             assert_ne!(prev, next);
+        }
+    }
+
+    #[test]
+    fn extend_linear_preserves_pos_and_appends() {
+        let mut q = PlayQueue::new(3, 9);
+        assert_eq!(q.remaining(), 2);
+        assert_eq!(q.advance(), Some(1));
+        assert_eq!(q.remaining(), 1);
+        q.extend(2);
+        assert_eq!(q.len(), 5);
+        assert_eq!(q.current(), Some(1));
+        assert_eq!(q.remaining(), 3);
+        assert_eq!(q.advance(), Some(2));
+        assert_eq!(q.advance(), Some(3));
+        assert_eq!(q.advance(), Some(4));
+        assert_eq!(q.advance(), None);
+    }
+
+    #[test]
+    fn extend_shuffle_keeps_played_and_includes_new() {
+        let mut q = PlayQueue::new(3, 42);
+        q.set_shuffle(true);
+        let first = q.current().unwrap();
+        let second = q.advance().unwrap();
+        assert_eq!(q.remaining(), 1);
+
+        q.extend(4);
+        assert_eq!(q.len(), 7);
+        assert_eq!(q.current(), Some(second));
+        assert_eq!(q.remaining(), 5);
+
+        let mut rest = vec![];
+        while let Some(track) = q.advance() {
+            rest.push(track);
+        }
+        assert_eq!(rest.len(), 5);
+        assert!(!rest.contains(&first));
+        assert!(!rest.contains(&second));
+        for idx in 3..7 {
+            assert!(rest.contains(&idx));
         }
     }
 }

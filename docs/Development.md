@@ -14,7 +14,7 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-Скрипт сам находит компилятор MSVC и Windows SDK, проверяет форматирование (`cargo fmt --check`), собирает `vka.exe`, прогоняет Clippy с `-D warnings`, запускает тесты и упаковывает однофайловый установщик `dist\VKA-0.2.0-Setup.exe`.
+Скрипт сам находит компилятор MSVC и Windows SDK, проверяет форматирование (`cargo fmt --check`), собирает `vka.exe`, прогоняет Clippy с `-D warnings`, запускает тесты и упаковывает однофайловый установщик `dist\VKA-0.2.1-Setup.exe`.
 
 Если все зависимости уже в кэше Cargo, можно добавить флаг `-Offline`.
 
@@ -33,7 +33,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 | `src/library.rs` | Чтение тегов (`lofty`), декодирование обложек, импорт/экспорт M3U и сохранение `library.json` |
 | `src/settings.rs` | Greyscale-палитры, сохранение `settings.json`, автозапуск и открытие папки данных |
 | `src/updater.rs` | Проверка обновлений на GitHub Releases, скачивание и автоматическая установка |
-| `src/setup.rs` | Однофайловый установщик и деинсталлятор (`VKA-0.2.0-Setup.exe`, поддержка `--silent`) |
+| `src/setup.rs` | Однофайловый установщик и деинсталлятор (`VKA-0.2.1-Setup.exe`, поддержка `--silent`) |
 | `build.rs` | Вшивание иконки `assets/vka.ico` и метаданных исполняемого файла |
 
 ## Как устроен установщик
