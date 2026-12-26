@@ -255,7 +255,7 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
                 if r.right > 0 && r.bottom > 0 {
                     a.w = (r.right as f64 / a.scale).ceil() as i32;
                     a.h = (r.bottom as f64 / a.scale).ceil() as i32;
-                    a.offset = a.offset.min(a.shown.len().saturating_sub(a.rows()));
+                    a.offset = a.offset.min(a.max_offset());
                     a.maybe_lazy_load();
                 }
                 auth::layout(a);
@@ -380,7 +380,7 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
                     a.offset = if up {
                         a.offset.saturating_sub(3)
                     } else {
-                        (a.offset + 3).min(a.shown.len().saturating_sub(a.rows()))
+                        (a.offset + 3).min(a.max_offset())
                     };
                     a.maybe_lazy_load();
                     a.pictures();

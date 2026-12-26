@@ -1,6 +1,6 @@
 [package]
 name = "vka"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "VKA (VKAudio) desktop player for Windows"
 license = "MIT"

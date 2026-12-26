@@ -167,11 +167,14 @@ pub struct App {
     pub account: Option<Arc<vk::Account>>,
     pub section: vk::Section,
     pub more: bool,
+    pub total: Option<usize>,
+    pub bg_loading: bool,
     pub images: HashMap<String, Vec<u8>>,
     requests: HashSet<String>,
     active: Vec<Track>,
     active_section: Option<vk::Section>,
     active_more: bool,
+    active_total: Option<usize>,
     active_gen: u64,
     active_loading: bool,
     pending_auto_next: bool,
@@ -183,7 +186,7 @@ pub struct App {
     pub settings_scroll: i32,
     pub dragging: Option<Action>,
     load_gen: u64,
-    cache: HashMap<String, (Vec<Track>, bool)>,
+    cache: HashMap<String, (Vec<Track>, bool, Option<usize>)>,
     last_media_key: Option<std::time::Instant>,
     pub now: Option<usize>,
     pub audio: Audio,
@@ -242,11 +245,14 @@ impl App {
             account: None,
             section: vk::Section::Mine,
             more: false,
+            total: None,
+            bg_loading: false,
             images: Default::default(),
             requests: Default::default(),
             active: vec![],
             active_section: None,
             active_more: false,
+            active_total: None,
             active_gen: 0,
             active_loading: false,
             pending_auto_next: false,
@@ -342,16 +348,79 @@ impl App {
         (904 - (self.h - auth::DECK_H)).max(0)
     }
 
+    pub fn list_total(&self) -> usize {
+        if self.page.is_vk() && (self.page == Page::VkSearch || self.query.trim().is_empty()) {
+            self.total.unwrap_or(self.shown.len()).max(self.shown.len())
+        } else {
+            self.shown.len()
+        }
+    }
+
+    pub fn max_offset(&self) -> usize {
+        self.list_total().saturating_sub(self.rows())
+    }
+
     pub fn maybe_lazy_load(&mut self) {
-        if !self.page.is_vk() || self.account.is_none() || !self.more || self.busy {
+        if !self.page.is_vk()
+            || self.account.is_none()
+            || !self.more
+            || self.busy
+            || self.bg_loading
+        {
             return;
         }
         if self.page != Page::VkSearch && !self.query.trim().is_empty() {
             return;
         }
-        if self.offset + self.rows() + 8 >= self.shown.len() {
-            self.load(self.section.clone(), true);
+        if self.section.is_deterministic() || self.offset + self.rows() + 8 >= self.shown.len() {
+            self.load_bg_next();
         }
+    }
+
+    fn fetch_paced(
+        account: &vk::Account,
+        section: &vk::Section,
+        offset: usize,
+        device_id: &str,
+        delay_ms: u64,
+    ) -> Result<vk::Items, String> {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        let mut attempt = 0;
+        loop {
+            let res = vk::fetch(account, section, offset, device_id);
+            match &res {
+                Err(msg) if msg.contains("VK 6") && attempt < 2 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1200 * attempt));
+                }
+                _ => return res,
+            }
+        }
+    }
+
+    fn load_bg_next(&mut self) {
+        let Some(account) = self.account.clone() else {
+            return;
+        };
+        if !self.more || self.busy || self.bg_loading {
+            return;
+        }
+        let section = self.section.clone();
+        let gen = self.load_gen;
+        let offset = self.api.len();
+        let device_id = self.settings.device_id.clone();
+        let urgent = self.pending_auto_next || self.offset + self.rows() + 8 >= self.shown.len();
+        let delay_ms = if urgent { 0 } else { 250 };
+        self.bg_loading = true;
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let data = Self::fetch_paced(&account, &section, offset, &device_id, delay_ms);
+            let _ = tx.send(Reply::List(gen, section, offset, data));
+            post(h as _, BATCH, 0, 0);
+        });
     }
 
     pub fn check_updates(&mut self, manual: bool) {
@@ -613,12 +682,14 @@ impl App {
         }
         if !append && !force {
             if let Some(key) = Self::cache_key(&section) {
-                if let Some((tracks, more)) = self.cache.get(&key).cloned() {
+                if let Some((tracks, more, total)) = self.cache.get(&key).cloned() {
                     self.load_gen += 1;
                     self.busy = false;
+                    self.bg_loading = false;
                     self.section = section;
                     self.api = tracks;
                     self.more = more;
+                    self.total = total;
                     self.offset = 0;
                     self.filter();
                     self.status = if self.api.is_empty() {
@@ -627,6 +698,9 @@ impl App {
                         String::new()
                     };
                     self.pictures();
+                    if self.section.is_deterministic() && self.more {
+                        self.load_bg_next();
+                    }
                     return;
                 }
             }
@@ -638,12 +712,16 @@ impl App {
             self.api.clear();
             self.shown.clear();
             self.more = false;
+            self.total = None;
             self.offset = 0;
+            self.busy = true;
+            self.bg_loading = false;
+        } else {
+            self.bg_loading = true;
         }
         self.section = section.clone();
         let device_id = self.settings.device_id.clone();
-        self.busy = true;
-        self.status = if append {
+        self.status = if append && self.api.is_empty() {
             "Загрузка…".into()
         } else {
             String::new()
@@ -651,7 +729,7 @@ impl App {
         let tx = self.sender.clone();
         let h = self.hwnd as usize;
         std::thread::spawn(move || {
-            let data = vk::fetch(&account, &section, offset, &device_id);
+            let data = Self::fetch_paced(&account, &section, offset, &device_id, 0);
             let _ = tx.send(Reply::List(gen, section, offset, data));
             post(h as _, BATCH, 0, 0);
         });
@@ -1020,9 +1098,12 @@ impl App {
                     }
                 }
                 Reply::List(gen, _, _, _) if gen != self.load_gen => {}
-                Reply::List(_, _, _, Err(e)) => {
+                Reply::List(_, _, offset, Err(e)) => {
                     self.busy = false;
-                    self.status = e;
+                    self.bg_loading = false;
+                    if offset == 0 || self.pending_auto_next {
+                        self.status = e;
+                    }
                     if self.pending_auto_next {
                         self.pending_auto_next = false;
                         self.playing = false;
@@ -1033,21 +1114,26 @@ impl App {
                 }
                 Reply::List(_, section, offset, Ok(data)) => {
                     self.busy = false;
+                    self.bg_loading = false;
                     let prev_offset = self.offset;
                     if offset == 0 {
                         self.api.clear();
                         self.offset = 0;
+                        self.total = data.total;
+                    } else if data.total.is_some() {
+                        self.total = data.total;
                     }
                     self.section = section.clone();
                     let has_more = data.more && !(offset > 0 && data.tracks.is_empty());
                     self.more = has_more;
                     if offset > 0 && self.from_api && self.active_section.as_ref() == Some(&section)
                     {
-                        self.extend_active_queue(offset, &data.tracks, has_more);
+                        self.extend_active_queue(offset, &data.tracks, has_more, data.total);
                     }
                     self.api.extend(data.tracks);
                     if let Some(key) = Self::cache_key(&section) {
-                        self.cache.insert(key, (self.api.clone(), self.more));
+                        self.cache
+                            .insert(key, (self.api.clone(), self.more, self.total));
                     }
                     self.status = if self.api.is_empty() {
                         "Здесь пока пусто".into()
@@ -1061,12 +1147,18 @@ impl App {
                     if self.page.is_vk() {
                         self.filter();
                         if offset > 0 {
-                            self.offset =
-                                prev_offset.min(self.shown.len().saturating_sub(self.rows()));
+                            self.offset = prev_offset.min(self.max_offset());
                         }
                     }
                     if self.pending_auto_next {
                         self.finish_pending_auto_next();
+                    }
+                    if self.page.is_vk()
+                        && self.section == section
+                        && self.section.is_deterministic()
+                        && self.more
+                    {
+                        self.load_bg_next();
                     }
                 }
                 Reply::QueueList(gen, _, _, _) if gen != self.active_gen => {}
@@ -1084,12 +1176,17 @@ impl App {
                 Reply::QueueList(_, section, offset, Ok(data)) => {
                     self.active_loading = false;
                     let has_more = data.more && !(offset > 0 && data.tracks.is_empty());
-                    self.extend_active_queue(offset, &data.tracks, has_more);
+                    self.extend_active_queue(offset, &data.tracks, has_more, data.total);
                     if let Some(key) = Self::cache_key(&section) {
-                        if let Some((cached_tracks, cached_more)) = self.cache.get_mut(&key) {
+                        if let Some((cached_tracks, cached_more, cached_total)) =
+                            self.cache.get_mut(&key)
+                        {
                             if cached_tracks.len() == offset {
                                 cached_tracks.extend(data.tracks.iter().cloned());
                                 *cached_more = has_more;
+                                if data.total.is_some() {
+                                    *cached_total = data.total;
+                                }
                             }
                         }
                     }
@@ -1097,11 +1194,19 @@ impl App {
                         let prev_offset = self.offset;
                         self.api.extend(data.tracks);
                         self.more = has_more;
+                        if data.total.is_some() {
+                            self.total = data.total;
+                        }
                         self.filter();
-                        self.offset = prev_offset.min(self.shown.len().saturating_sub(self.rows()));
+                        self.offset = prev_offset.min(self.max_offset());
                     }
                     if self.pending_auto_next {
                         self.finish_pending_auto_next();
+                    } else if section.is_deterministic()
+                        && self.active_more
+                        && self.account.is_some()
+                    {
+                        self.maybe_prefetch_queue();
                     }
                 }
                 Reply::Local(list) => {
@@ -1148,14 +1253,22 @@ impl App {
             self.active = self.api.clone();
             self.active_section = Some(self.section.clone());
             self.active_more = self.more;
+            self.active_total = self.total;
         } else {
             self.active.clear();
             self.active_section = None;
             self.active_more = false;
+            self.active_total = None;
         }
     }
 
-    fn extend_active_queue(&mut self, offset: usize, tracks: &[Track], more: bool) {
+    fn extend_active_queue(
+        &mut self,
+        offset: usize,
+        tracks: &[Track],
+        more: bool,
+        total: Option<usize>,
+    ) {
         if self.active.len() != offset {
             return;
         }
@@ -1171,6 +1284,9 @@ impl App {
         self.playlist.extend(added);
         self.order.extend(added_count);
         self.active_more = more && !tracks.is_empty();
+        if total.is_some() {
+            self.active_total = total;
+        }
     }
 
     fn maybe_prefetch_queue(&mut self) {
@@ -1183,7 +1299,7 @@ impl App {
         let Some(account) = self.account.clone() else {
             return;
         };
-        if !self.pending_auto_next && self.order.remaining() > 5 {
+        if !section.is_deterministic() && !self.pending_auto_next && self.order.remaining() > 5 {
             return;
         }
         let same_view = self.page.is_vk()
@@ -1191,8 +1307,8 @@ impl App {
             && self.api.len() == self.active.len()
             && (self.page == Page::VkSearch || self.query.trim().is_empty());
         if same_view {
-            if !self.busy {
-                self.load(section, true);
+            if !self.busy && !self.bg_loading {
+                self.load_bg_next();
             }
             return;
         }
@@ -1200,10 +1316,11 @@ impl App {
         let gen = self.active_gen;
         let offset = self.active.len();
         let device_id = self.settings.device_id.clone();
+        let delay_ms = if self.pending_auto_next { 0 } else { 250 };
         let tx = self.sender.clone();
         let h = self.hwnd as usize;
         std::thread::spawn(move || {
-            let data = vk::fetch(&account, &section, offset, &device_id);
+            let data = Self::fetch_paced(&account, &section, offset, &device_id, delay_ms);
             let _ = tx.send(Reply::QueueList(gen, section, offset, data));
             post(h as _, BATCH, 0, 0);
         });
@@ -1238,6 +1355,7 @@ impl App {
         self.active.clear();
         self.active_section = None;
         self.active_more = false;
+        self.active_total = None;
         self.active_gen = self.active_gen.wrapping_add(1);
         self.active_loading = false;
         self.pending_auto_next = false;
@@ -1428,9 +1546,11 @@ impl App {
                 if page == Page::VkSearch {
                     self.load_gen += 1;
                     self.busy = false;
+                    self.bg_loading = false;
                     self.api.clear();
                     self.shown.clear();
                     self.more = false;
+                    self.total = None;
                     self.section = vk::Section::Search(String::new());
                 } else {
                     self.load_opts(page.section(&self.query), false, false);
@@ -1438,13 +1558,16 @@ impl App {
             } else {
                 self.load_gen += 1;
                 self.busy = false;
+                self.bg_loading = false;
                 self.api.clear();
                 self.shown.clear();
+                self.total = None;
                 self.maybe_auto_qr();
             }
         } else {
             self.load_gen += 1;
             self.busy = false;
+            self.bg_loading = false;
             self.filter();
         }
         auth::layout(self);
@@ -1534,7 +1657,7 @@ impl App {
                 self.audio.send(Command::Volume(self.volume));
             }
             Action::ScrollTrack => {
-                let max_off = self.shown.len().saturating_sub(self.rows());
+                let max_off = self.max_offset();
                 if max_off > 0 {
                     let top = self.top() + 4;
                     let total_h = (self.rows() as i32 * self.row_h()).max(40);
@@ -1654,6 +1777,8 @@ impl App {
                     self.cancel_qr();
                     self.remember = false;
                     self.more = false;
+                    self.total = None;
+                    self.bg_loading = false;
                     self.section = vk::Section::Mine;
                     self.saved = !auth::forget();
                     self.go(crate::app::Page::VkMine);
@@ -1703,7 +1828,13 @@ impl App {
             }
             Next => self.smart_next(false),
             Prev => self.smart_prev(false),
-            Shuffle => self.order.set_shuffle(!self.order.is_shuffled()),
+            Shuffle => {
+                let next = !self.order.is_shuffled();
+                self.order.set_shuffle(next);
+                if next {
+                    self.maybe_prefetch_queue();
+                }
+            }
             Repeat => self.order.set_repeat(match self.order.repeat() {
                 RepeatMode::Off => RepeatMode::All,
                 RepeatMode::All => RepeatMode::One,

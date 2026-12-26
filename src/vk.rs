@@ -47,6 +47,17 @@ impl Section {
             Self::Search(_) => "Поиск",
         }
     }
+
+    pub fn is_deterministic(&self) -> bool {
+        matches!(
+            self,
+            Self::Mine
+                | Self::Playlists
+                | Self::Friends
+                | Self::FriendAudio { .. }
+                | Self::Album { .. }
+        )
+    }
 }
 
 pub struct Account {
@@ -129,6 +140,7 @@ pub enum OtpOutcome {
 pub struct Items {
     pub tracks: Vec<Track>,
     pub more: bool,
+    pub total: Option<usize>,
 }
 
 pub(crate) fn agent() -> &'static ureq::Agent {
@@ -731,11 +743,13 @@ fn parse(v: &Value, albums: bool, offset: usize) -> Result<Items, String> {
             album,
         });
     }
-    let more = !items.is_empty()
-        && v["count"]
-            .as_u64()
-            .map_or(items.len() >= 100, |n| n as usize > offset + items.len());
-    Ok(Items { tracks, more })
+    let total = v["count"].as_u64().map(|n| n as usize);
+    let more = !items.is_empty() && total.map_or(items.len() >= 100, |n| n > offset + items.len());
+    Ok(Items {
+        tracks,
+        more,
+        total,
+    })
 }
 
 fn parse_friends(v: &Value, offset: usize) -> Result<Items, String> {
@@ -774,11 +788,13 @@ fn parse_friends(v: &Value, offset: usize) -> Result<Items, String> {
             album: Some(Section::FriendAudio { id, name }),
         });
     }
-    let more = !items.is_empty()
-        && v["count"]
-            .as_u64()
-            .map_or(items.len() >= 100, |n| n as usize > offset + items.len());
-    Ok(Items { tracks, more })
+    let total = v["count"].as_u64().map(|n| n as usize);
+    let more = !items.is_empty() && total.map_or(items.len() >= 100, |n| n > offset + items.len());
+    Ok(Items {
+        tracks,
+        more,
+        total,
+    })
 }
 
 pub fn fetch(

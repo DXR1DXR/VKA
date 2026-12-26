@@ -6,7 +6,7 @@
 
 ## Установка
 
-Скачайте **`VKA-0.2.1-Setup.exe`** из раздела [Releases](https://github.com/DXR1DXR/VKA/releases) и запустите:
+Скачайте **`VKA-0.2.2-Setup.exe`** из раздела [Releases](https://github.com/DXR1DXR/VKA/releases) и запустите:
 
 - приложение установится в `%LOCALAPPDATA%\Programs\VKA` (права администратора не нужны);
 - появятся ярлыки на **рабочем столе** и в меню **«Пуск»** (находится через поиск Windows);

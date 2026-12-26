@@ -1120,11 +1120,25 @@ impl Canvas {
             Page::VkSearch => {
                 if a.api.is_empty() {
                     "Найдите трек или исполнителя во ВКонтакте".into()
+                } else if let Some(total) = a.total.filter(|&t| t > a.api.len()) {
+                    format!("Найдено: {} из {total}", a.api.len())
                 } else {
                     format!("Найдено: {}", a.api.len())
                 }
             }
-            _ => format!("Загружено: {}", a.api.len()),
+            _ => {
+                if let Some(total) = a.total.filter(|&t| t > a.api.len()) {
+                    if a.bg_loading {
+                        format!("Загружено: {} из {total}…", a.api.len())
+                    } else {
+                        format!("Загружено: {} из {total}", a.api.len())
+                    }
+                } else if a.bg_loading {
+                    format!("Загружено: {}…", a.api.len())
+                } else {
+                    format!("Загружено: {}", a.api.len())
+                }
+            }
         };
         self.text(&subtitle, tx, 58, title_w, 20, 12, self.p.muted, 400);
 
@@ -1605,11 +1619,36 @@ impl Canvas {
             return;
         }
 
-        for (row, &i) in a.shown.iter().skip(a.offset).take(a.rows()).enumerate() {
+        let list_total = a.list_total();
+        for row in 0..a.rows() {
+            let idx = a.offset + row;
+            if idx >= list_total {
+                break;
+            }
+            let y = a.top() + row as i32 * rh + 4;
+            let ax = left + 10;
+            let ay = y + art_off - 2;
+            let Some(&i) = a.shown.get(idx) else {
+                let shift = (row as i32 % 3) * 38;
+                let w1 = (width / 3 - shift).clamp(110, 290);
+                let w2 = (width / 5 + (row as i32 % 2) * 32).clamp(80, 180);
+                self.fill(ax, ay, art_sz, art_sz, 6, self.p.surface);
+                let ty = y + (rh - 4 - 28) / 2;
+                self.fill(ax + art_sz + 14, ty, w1, 11, 5, self.p.surface_hi);
+                self.fill(ax + art_sz + 14, ty + 18, w2, 9, 4, self.p.surface);
+                self.fill(
+                    left + width - 64,
+                    y + (rh - 14) / 2,
+                    36,
+                    9,
+                    4,
+                    self.p.surface,
+                );
+                continue;
+            };
             let Some(t) = a.visible_tracks().get(i) else {
                 continue;
             };
-            let y = a.top() + row as i32 * rh + 4;
             let selected = a.selected(i);
             let hot = self.hover == Some(Action::Play(i));
             let is_played = a.settings.highlight_played && a.played.contains(&t.path);
@@ -1620,9 +1659,6 @@ impl Canvas {
                 self.fill(left, y, width, rh - 4, 8, self.p.surface);
             }
             self.hit(Action::Play(i), left, y, width, rh - 4);
-
-            let ax = left + 10;
-            let ay = y + art_off - 2;
             if let Some(b) = a
                 .images
                 .get(&t.art)
@@ -1767,10 +1803,10 @@ impl Canvas {
             }
         }
 
-        if a.shown.len() > a.rows() {
+        if list_total > a.rows() {
             let track_y = a.top() + 4;
             let total_h = (a.rows() as i32 * rh).max(40);
-            let max = a.shown.len() as i32;
+            let max = list_total as i32;
             let thumb_h = (total_h * a.rows() as i32 / max).max(28);
             let max_off = (max - a.rows() as i32).max(1);
             let thumb_y = track_y + (total_h - thumb_h) * a.offset as i32 / max_off;
