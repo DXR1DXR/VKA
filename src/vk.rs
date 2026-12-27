@@ -11,9 +11,8 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 pub const APP_ID: &str = "2274003";
 pub const CLIENT_SECRET: &str = "hHbZxrka2uZ6jB1inYsH";
 pub const API_VERSION: &str = "5.291";
-pub const QR_API_VERSION: &str = "5.280";
 pub const USER_AGENT: &str =
-    "VKAndroidApp/8.154-99999 (Android 14; SDK 34; arm64-v8a; SM-A546B; ru; 1080x2340)";
+    "VKAndroidApp/8.154-99999 (Android 12; SDK 32; arm64-v8a; Pixel 6; ru; 2960x1440)";
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum Section {
@@ -67,9 +66,72 @@ pub struct Account {
     pub photo: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptchaChallenge {
+    pub sid: String,
+    pub img_url: String,
+    pub img: Option<(u32, u32, Vec<u8>)>,
+    pub redirect_uri: String,
+    pub remixstlid: String,
+    pub anon: String,
+}
+
+impl CaptchaChallenge {
+    pub fn is_not_robot(&self) -> bool {
+        !self.redirect_uri.is_empty() && self.img.is_none()
+    }
+}
+
+pub fn extract_success_token(input: &str) -> String {
+    let s = input.trim();
+    if let Ok(u) = url::Url::parse(s) {
+        for (k, v) in u.query_pairs() {
+            if k == "success_token" && !v.is_empty() {
+                return v.to_string();
+            }
+        }
+        if let Some(frag) = u.fragment() {
+            for part in frag.split('&') {
+                if let Some(v) = part.strip_prefix("success_token=") {
+                    if !v.is_empty() {
+                        return v.to_string();
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pos) = s.find("success_token=") {
+        let rest = &s[pos + "success_token=".len()..];
+        let end = rest.find(['&', '#', ' ', '\r', '\n']).unwrap_or(rest.len());
+        if end > 0 {
+            return rest[..end].to_string();
+        }
+    }
+    s.to_string()
+}
+
+pub fn allowed_captcha_redirect(s: &str) -> bool {
+    let Ok(url) = url::Url::parse(s) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url
+            .host_str()
+            .is_some_and(|h| matches!(h, "id.vk.ru" | "id.vk.com" | "vk.ru" | "vk.com"))
+}
+
 pub enum LoginOutcome {
     Ready(Account),
     Need2Fa { mask: String },
+    NeedCaptcha(CaptchaChallenge),
+}
+
+pub enum PhoneAuthOutcome {
+    Ready(AuthSession),
+    NeedCaptcha(CaptchaChallenge),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,13 +224,34 @@ pub(crate) fn agent() -> &'static ureq::Agent {
 }
 
 pub(crate) fn vk_post(url: &str, form: &[(&str, &str)]) -> Result<Value, String> {
-    agent()
+    vk_post_with_cookie(url, form, None)
+}
+
+pub(crate) fn vk_post_with_cookie(
+    url: &str,
+    form: &[(&str, &str)],
+    cookie: Option<&str>,
+) -> Result<Value, String> {
+    let mut req = agent()
         .post(url)
         .header("User-Agent", USER_AGENT)
         .header("X-VK-Android-Client", "new")
         .header("Referer", "https://id.vk.ru/")
         .header("Origin", "https://id.vk.ru")
-        .send_form(form.iter().copied())
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .header("Sec-Fetch-Site", "same-site")
+        .header("Sec-Ch-Ua-Platform", "\"Android\"")
+        .header("Sec-Ch-Ua-Mobile", "?1")
+        .header(
+            "Sec-Ch-Ua",
+            "\"Google Chrome\";v=\"117\", \"Not;A=Brand\";v=\"8\", \"Chromium\";v=\"117\"",
+        )
+        .header("X-Quic", "1");
+    if let Some(c) = cookie.filter(|s| !s.is_empty()) {
+        req = req.header("Cookie", c);
+    }
+    req.send_form(form.iter().copied())
         .map_err(|_| "Нет ответа от API VK. Проверьте соединение".to_string())?
         .body_mut()
         .read_json()
@@ -178,15 +261,24 @@ pub(crate) fn vk_post(url: &str, form: &[(&str, &str)]) -> Result<Value, String>
 pub(crate) fn error(value: Value) -> Result<Value, String> {
     if let Some(e) = value.get("error") {
         let n = e["error_code"].as_i64().unwrap_or(-1);
+        let sub = e["error_subcode"].as_i64();
+        let text = e["error_text"].as_str().filter(|s| !s.is_empty());
         let msg = match n {
             5 => "Недействительный токен. Войдите заново",
             6 => "Слишком много запросов. Повторите позже",
-            14 | 17 => "VK требует подтверждение аккаунта",
+            14 => "VK запросил капчу",
+            17 => "VK требует подтверждение аккаунта",
             7 | 15 | 201 | 270 => "У приложения нет прав на этот раздел",
             100 => "VK отклонил параметры запроса",
-            _ => e["error_msg"].as_str().unwrap_or("Метод недоступен"),
+            _ => text
+                .or_else(|| e["error_msg"].as_str())
+                .unwrap_or("Метод недоступен"),
         };
-        return Err(format!("{msg} · VK {n}"));
+        let suffix = match sub {
+            Some(s) => format!("VK {n}/{s}"),
+            None => format!("VK {n}"),
+        };
+        return Err(format!("{msg} · {suffix}"));
     }
     value
         .get("response")
@@ -322,7 +414,76 @@ pub fn verify_with_id(token: String, user_id: Option<i64>) -> Result<Account, St
     })
 }
 
-fn parse_login_error(obj: &Value) -> Result<Option<LoginOutcome>, String> {
+fn captcha_url_allowed(s: &str) -> bool {
+    let Ok(url) = url::Url::parse(s) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && (cdn(s)
+            || url.host_str().is_some_and(|h| {
+                matches!(h, "vk.ru" | "vk.com" | "api.vk.ru" | "api.vk.com")
+                    && url.path().starts_with("/captcha.php")
+            }))
+}
+
+pub fn fetch_captcha(url: &str) -> Option<(u32, u32, Vec<u8>)> {
+    if !captcha_url_allowed(url) {
+        return None;
+    }
+    let bytes = agent()
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .ok()?
+        .body_mut()
+        .with_config()
+        .limit(2_000_000)
+        .read_to_vec()
+        .ok()?;
+    crate::library::decode_rect(&bytes)
+}
+
+fn extract_captcha(e: &Value, anon: &str) -> Option<CaptchaChallenge> {
+    let sid = e["captcha_sid"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| e["captcha_sid"].as_u64().map(|n| n.to_string()))
+        .filter(|s| !s.is_empty())?;
+    let redirect_uri = e["redirect_uri"]
+        .as_str()
+        .filter(|s| allowed_captcha_redirect(s))
+        .unwrap_or_default()
+        .to_string();
+    let remixstlid = e["remixstlid"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| e["remixstlid"].as_i64().map(|n| n.to_string()))
+        .or_else(|| e["remixstlid"].as_u64().map(|n| n.to_string()))
+        .unwrap_or_default();
+    let img_url = e["captcha_img"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    let img = if !img_url.is_empty() && redirect_uri.is_empty() {
+        fetch_captcha(&img_url)
+    } else {
+        None
+    };
+    Some(CaptchaChallenge {
+        sid,
+        img_url,
+        img,
+        redirect_uri,
+        remixstlid,
+        anon: anon.to_string(),
+    })
+}
+
+fn parse_login_error(obj: &Value, anon: &str) -> Result<Option<LoginOutcome>, String> {
     if obj
         .get("access_token")
         .and_then(Value::as_str)
@@ -335,7 +496,13 @@ fn parse_login_error(obj: &Value) -> Result<Option<LoginOutcome>, String> {
             let mask = obj["phone_mask"].as_str().unwrap_or_default().to_string();
             Ok(Some(LoginOutcome::Need2Fa { mask }))
         }
-        "need_captcha" => Err("VK запросил капчу. Попробуйте вход по QR-коду.".into()),
+        "need_captcha" => {
+            if let Some(ch) = extract_captcha(obj, anon) {
+                Ok(Some(LoginOutcome::NeedCaptcha(ch)))
+            } else {
+                Err("VK запросил капчу. Попробуйте вход по QR-коду.".into())
+            }
+        }
         "invalid_client" => Err("Неверный логин или пароль".into()),
         _ => {
             let msg = obj["error_description"]
@@ -378,13 +545,21 @@ fn parse_methods(v: &Value) -> Vec<VerificationMethod> {
     methods
 }
 
-pub fn start_phone_auth(login: &str, device_id: &str) -> Result<AuthSession, String> {
+pub fn start_phone_auth(
+    login: &str,
+    device_id: &str,
+    captcha: Option<(&str, &str, &str, bool)>,
+    anon_override: Option<&str>,
+) -> Result<PhoneAuthOutcome, String> {
     let login = login.trim();
     if login.is_empty() {
         return Err("Введите телефон или email".into());
     }
-    let anon = get_anonym_token(device_id, API_VERSION)?;
-    let form = [
+    let anon = match anon_override.filter(|s| !s.is_empty()) {
+        Some(a) => a.to_string(),
+        None => get_anonym_token(device_id, API_VERSION)?,
+    };
+    let mut form = vec![
         ("login", login),
         ("force_password", "0"),
         (
@@ -399,24 +574,48 @@ pub fn start_phone_auth(login: &str, device_id: &str) -> Result<AuthSession, Str
         ("v", API_VERSION),
         ("lang", "ru"),
     ];
-    let resp = error(vk_post(
+    let cookie_val;
+    let mut cookie_opt = None;
+    if let Some((sid, key, remixstlid, is_success_token)) = captcha {
+        form.push(("captcha_sid", sid));
+        if is_success_token {
+            form.push(("success_token", key));
+        } else {
+            form.push(("captcha_key", key));
+            form.push(("confirm", "1"));
+        }
+        if !remixstlid.is_empty() {
+            cookie_val = format!("remixstlid={remixstlid}");
+            cookie_opt = Some(cookie_val.as_str());
+        }
+    }
+    let raw = vk_post_with_cookie(
         "https://api.vk.ru/method/auth.validateAccount",
         &form,
-    )?)?;
+        cookie_opt,
+    )?;
+    if let Some(e) = raw.get("error") {
+        if e["error_code"].as_i64() == Some(14) {
+            if let Some(ch) = extract_captcha(e, &anon) {
+                return Ok(PhoneAuthOutcome::NeedCaptcha(ch));
+            }
+        }
+    }
+    let resp = error(raw)?;
     let sid = resp["sid"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("VK не вернул идентификатор сессии")?
         .to_string();
-    let methods_url = format!(
-        "https://api.vk.ru/method/ecosystem.getVerificationMethods?v={API_VERSION}&client_id={APP_ID}"
-    );
     let methods = vk_post(
-        &methods_url,
+        "https://api.vk.ru/method/ecosystem.getVerificationMethods",
         &[
             ("sid", sid.as_str()),
+            ("api_id", APP_ID),
+            ("access_token", anon.as_str()),
             ("device_id", device_id),
-            ("anonymous_token", anon.as_str()),
+            ("v", API_VERSION),
+            ("lang", "ru"),
         ],
     )
     .and_then(error)
@@ -428,12 +627,12 @@ pub fn start_phone_auth(login: &str, device_id: &str) -> Result<AuthSession, Str
             priority: 99,
         }]
     });
-    Ok(AuthSession {
+    Ok(PhoneAuthOutcome::Ready(AuthSession {
         login: login.to_string(),
         anon,
         sid,
         methods,
-    })
+    }))
 }
 
 pub fn send_otp(
@@ -505,7 +704,7 @@ fn complete_without_password(
         ("anonymous_token", anon),
     ];
     let obj = vk_post("https://api.vk.ru/oauth/token", &form)?;
-    if parse_login_error(&obj)?.is_some() {
+    if parse_login_error(&obj, anon)?.is_some() {
         return Err("VK требует дополнительное подтверждение".into());
     }
     let token = obj["access_token"]
@@ -557,6 +756,7 @@ pub fn login_password(
     sid: Option<&str>,
     anon_override: Option<&str>,
     device_id: &str,
+    captcha: Option<(&str, &str, &str, bool)>,
 ) -> Result<LoginOutcome, String> {
     let login = login.trim();
     if login.is_empty() || password.is_empty() {
@@ -575,11 +775,10 @@ pub fn login_password(
         ("username", login),
         ("password", password),
         ("scope", "all"),
+        ("supported_ways", "push,email"),
         ("device_id", device_id),
         ("device_os", "android"),
-        ("client_id", APP_ID),
         ("api_id", APP_ID),
-        ("client_secret", CLIENT_SECRET),
         ("https", "1"),
         ("lang", "ru"),
         ("v", API_VERSION),
@@ -595,8 +794,22 @@ pub fn login_password(
     if let Some(c) = code.map(str::trim).filter(|s| !s.is_empty()) {
         form.push(("code", c));
     }
-    let obj = vk_post("https://api.vk.ru/oauth/token", &form)?;
-    if let Some(outcome) = parse_login_error(&obj)? {
+    let cookie_val;
+    let mut cookie_opt = None;
+    if let Some((csid, ckey, remixstlid, is_success_token)) = captcha {
+        form.push(("captcha_sid", csid));
+        if is_success_token {
+            form.push(("success_token", ckey));
+        } else {
+            form.push(("captcha_key", ckey));
+        }
+        if !remixstlid.is_empty() {
+            cookie_val = format!("remixstlid={remixstlid}");
+            cookie_opt = Some(cookie_val.as_str());
+        }
+    }
+    let obj = vk_post_with_cookie("https://api.vk.ru/oauth/token", &form, cookie_opt)?;
+    if let Some(outcome) = parse_login_error(&obj, anon)? {
         return Ok(outcome);
     }
     let token = obj["access_token"]
@@ -1397,20 +1610,20 @@ mod tests {
     fn login_errors_parse() {
         let v2fa = json!({"error": "need_validation", "phone_mask": "+7 *** *** 12 34"});
         assert!(matches!(
-            parse_login_error(&v2fa),
+            parse_login_error(&v2fa, ""),
             Ok(Some(LoginOutcome::Need2Fa { mask })) if mask == "+7 *** *** 12 34"
         ));
         let invalid = json!({"error": "invalid_client", "error_description": "Username or password is incorrect"});
         assert!(matches!(
-            parse_login_error(&invalid),
+            parse_login_error(&invalid, ""),
             Err(msg) if msg.contains("логин")
         ));
         let captcha = json!({"error": "need_captcha"});
         assert!(matches!(
-            parse_login_error(&captcha),
+            parse_login_error(&captcha, ""),
             Err(msg) if msg.contains("капчу")
         ));
         let ok = json!({"access_token": "abc", "user_id": 1});
-        assert!(matches!(parse_login_error(&ok), Ok(None)));
+        assert!(matches!(parse_login_error(&ok, ""), Ok(None)));
     }
 }

@@ -70,6 +70,13 @@ pub enum AuthStage {
         password: String,
         mask: String,
     },
+    Captcha {
+        login: String,
+        session: Option<vk::AuthSession>,
+        password: Option<String>,
+        code: Option<String>,
+        challenge: vk::CaptchaChallenge,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +104,7 @@ pub enum Action {
     NewQr,
     SubmitQrCode,
     LoginSubmit,
+    OpenCaptchaBrowser,
     PickMethod(usize),
     SwitchToQrFromMethods,
     CancelAuthStage,
@@ -126,7 +134,8 @@ enum Reply {
     QrValidate(u64, Result<bool, String>),
     Local(Vec<Track>),
     Auth(Result<vk::Account, String>, bool),
-    PhoneValidated(Result<vk::AuthSession, String>),
+    PhoneValidated(String, Result<vk::PhoneAuthOutcome, String>),
+    CaptchaToken(u64, Result<String, String>),
     OtpSent(
         vk::AuthSession,
         vk::VerificationMethod,
@@ -163,6 +172,7 @@ pub struct App {
     pub saved: bool,
     pub challenge: Option<Arc<qr::Challenge>>,
     qr_id: u64,
+    captcha_gen: u64,
     pending: bool,
     pub account: Option<Arc<vk::Account>>,
     pub section: vk::Section,
@@ -237,10 +247,11 @@ impl App {
             edit_secret: auth::create_edit(hwnd, true, s),
             auth_tab: AuthTab::Phone,
             auth_stage: AuthStage::Normal,
-            remember: false,
+            remember: true,
             saved: false,
             challenge: None,
             qr_id: 0,
+            captcha_gen: 0,
             pending: false,
             account: None,
             section: vk::Section::Mine,
@@ -508,9 +519,10 @@ impl App {
                 self.status = "Проверяю аккаунт VK…".into();
                 let tx = self.sender.clone();
                 let h = self.hwnd as usize;
+                let login_for_reply = login.clone();
                 std::thread::spawn(move || {
-                    let res = vk::start_phone_auth(&login, &device_id);
-                    let _ = tx.send(Reply::PhoneValidated(res));
+                    let res = vk::start_phone_auth(&login, &device_id, None, None);
+                    let _ = tx.send(Reply::PhoneValidated(login_for_reply, res));
                     post(h as _, BATCH, 0, 0);
                 });
             }
@@ -550,6 +562,7 @@ impl App {
                         Some(&session.sid),
                         Some(&session.anon),
                         &device_id,
+                        None,
                     );
                     let _ = tx.send(Reply::PasswordAuth(res, session, password, remember));
                     post(h as _, BATCH, 0, 0);
@@ -575,13 +588,124 @@ impl App {
                         Some(&session.sid),
                         Some(&session.anon),
                         &device_id,
+                        None,
                     );
                     let _ = tx.send(Reply::PasswordAuth(res, session, password, remember));
                     post(h as _, BATCH, 0, 0);
                 });
             }
+            AuthStage::Captcha {
+                login,
+                session,
+                password,
+                code,
+                challenge,
+            } => {
+                let raw_input = auth::read(self.edit_primary);
+                if raw_input.is_empty() {
+                    self.status = if challenge.is_not_robot() {
+                        "Пройдите проверку в браузере или вставьте success_token".into()
+                    } else {
+                        "Введите код с картинки".into()
+                    };
+                    return;
+                }
+                let is_not_robot = challenge.is_not_robot();
+                let key = if is_not_robot {
+                    vk::extract_success_token(&raw_input)
+                } else {
+                    raw_input
+                };
+                self.submit_captcha_answer(
+                    login,
+                    session,
+                    password,
+                    code,
+                    challenge,
+                    key,
+                    is_not_robot,
+                );
+            }
             AuthStage::QrCode | AuthStage::Methods(_) => {}
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_captcha_answer(
+        &mut self,
+        login: String,
+        session: Option<vk::AuthSession>,
+        password: Option<String>,
+        code: Option<String>,
+        challenge: vk::CaptchaChallenge,
+        key: String,
+        is_success_token: bool,
+    ) {
+        self.captcha_gen = self.captcha_gen.wrapping_add(1);
+        self.busy = true;
+        self.status = "Проверяю подтверждение VK…".into();
+        let remember = self.remember;
+        let device_id = self.settings.device_id.clone();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        if let (Some(sess), Some(pass)) = (session, password) {
+            std::thread::spawn(move || {
+                let res = vk::login_password(
+                    &sess.login,
+                    &pass,
+                    code.as_deref(),
+                    Some(&sess.sid),
+                    Some(&sess.anon),
+                    &device_id,
+                    Some((
+                        &challenge.sid,
+                        &key,
+                        &challenge.remixstlid,
+                        is_success_token,
+                    )),
+                );
+                let _ = tx.send(Reply::PasswordAuth(res, sess, pass, remember));
+                post(h as _, BATCH, 0, 0);
+            });
+        } else {
+            let login_for_reply = login.clone();
+            std::thread::spawn(move || {
+                let res = vk::start_phone_auth(
+                    &login,
+                    &device_id,
+                    Some((
+                        &challenge.sid,
+                        &key,
+                        &challenge.remixstlid,
+                        is_success_token,
+                    )),
+                    Some(&challenge.anon),
+                );
+                let _ = tx.send(Reply::PhoneValidated(login_for_reply, res));
+                post(h as _, BATCH, 0, 0);
+            });
+        }
+    }
+
+    fn open_captcha_browser(&mut self) {
+        let AuthStage::Captcha { challenge, .. } = &self.auth_stage else {
+            return;
+        };
+        if !vk::allowed_captcha_redirect(&challenge.redirect_uri) {
+            self.status = "Недопустимая ссылка проверки VK".into();
+            return;
+        }
+        let redirect_uri = challenge.redirect_uri.clone();
+        self.captcha_gen = self.captcha_gen.wrapping_add(1);
+        let gen = self.captcha_gen;
+        self.status = "Открыто окно проверки VK. Пройдите её…".into();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let res = captcha_view::show(&redirect_uri);
+            let _ = tx.send(Reply::CaptchaToken(gen, res));
+            post(h as _, BATCH, 0, 0);
+        });
     }
 
     fn pick_method(&mut self, index: usize) {
@@ -598,9 +722,7 @@ impl App {
             self.auth_stage = AuthStage::PasswordInput { session };
             self.status.clear();
             auth::layout(self);
-            unsafe {
-                SetFocus(self.edit_secret);
-            }
+            auth::focus(self.edit_secret);
             return;
         }
         self.busy = true;
@@ -926,9 +1048,7 @@ impl App {
                         self.auth_stage = AuthStage::QrCode;
                         self.status = "Введите код из приложения VK на телефоне".into();
                         auth::layout(self);
-                        unsafe {
-                            SetFocus(self.edit_primary);
-                        }
+                        auth::focus(self.edit_primary);
                     }
                 }
                 Reply::QrCheck(_, Ok(qr::State::Confirm)) => {
@@ -946,13 +1066,50 @@ impl App {
                     self.busy = false;
                     self.status = e;
                 }
-                Reply::PhoneValidated(Ok(session)) => {
+                Reply::PhoneValidated(_, Ok(vk::PhoneAuthOutcome::Ready(session))) => {
                     self.busy = false;
                     self.status.clear();
                     self.auth_stage = AuthStage::Methods(session);
                     auth::layout(self);
                 }
-                Reply::PhoneValidated(Err(e)) => {
+                Reply::PhoneValidated(login, Ok(vk::PhoneAuthOutcome::NeedCaptcha(challenge))) => {
+                    self.busy = false;
+                    self.status = if challenge.is_not_robot() {
+                        "Нажмите «Открыть проверку VK», пройдите её в браузере.".into()
+                    } else if challenge.img.is_some() {
+                        "Введите символы с картинки".into()
+                    } else {
+                        "Не удалось загрузить капчу. Попробуйте ещё раз или вход по QR-коду.".into()
+                    };
+                    self.auth_stage = AuthStage::Captcha {
+                        login,
+                        session: None,
+                        password: None,
+                        code: None,
+                        challenge,
+                    };
+                    auth::layout(self);
+                    auth::focus(self.edit_primary);
+                }
+                Reply::CaptchaToken(gen, _) if gen != self.captcha_gen => {}
+                Reply::CaptchaToken(_, Ok(token)) => {
+                    if let AuthStage::Captcha {
+                        login,
+                        session,
+                        password,
+                        code,
+                        challenge,
+                    } = self.auth_stage.clone()
+                    {
+                        self.submit_captcha_answer(
+                            login, session, password, code, challenge, token, true,
+                        );
+                    }
+                }
+                Reply::CaptchaToken(_, Err(e)) => {
+                    self.status = e;
+                }
+                Reply::PhoneValidated(_, Err(e)) => {
                     self.busy = false;
                     self.status = e;
                 }
@@ -966,9 +1123,7 @@ impl App {
                         info,
                     };
                     auth::layout(self);
-                    unsafe {
-                        SetFocus(self.edit_primary);
-                    }
+                    auth::focus(self.edit_primary);
                 }
                 Reply::OtpSent(_, _, Err(e)) => {
                     self.busy = false;
@@ -984,9 +1139,7 @@ impl App {
                     self.status.clear();
                     self.auth_stage = AuthStage::PasswordInput { session };
                     auth::layout(self);
-                    unsafe {
-                        SetFocus(self.edit_secret);
-                    }
+                    auth::focus(self.edit_secret);
                 }
                 Reply::OtpVerified(_, Err(e), _) => {
                     self.busy = false;
@@ -1014,9 +1167,32 @@ impl App {
                         format!("Введите код подтверждения ({mask})")
                     };
                     auth::layout(self);
-                    unsafe {
-                        SetFocus(self.edit_primary);
-                    }
+                    auth::focus(self.edit_primary);
+                }
+                Reply::PasswordAuth(
+                    Ok(vk::LoginOutcome::NeedCaptcha(challenge)),
+                    session,
+                    password,
+                    _,
+                ) => {
+                    self.busy = false;
+                    self.status = if challenge.is_not_robot() {
+                        "Нажмите «Открыть проверку VK», пройдите её в браузере.".into()
+                    } else if challenge.img.is_some() {
+                        "Введите символы с картинки".into()
+                    } else {
+                        "Не удалось загрузить капчу. Попробуйте ещё раз или вход по QR-коду.".into()
+                    };
+                    let login = session.login.clone();
+                    self.auth_stage = AuthStage::Captcha {
+                        login,
+                        session: Some(session),
+                        password: Some(password),
+                        code: None,
+                        challenge,
+                    };
+                    auth::layout(self);
+                    auth::focus(self.edit_primary);
                 }
                 Reply::PasswordAuth(Err(e), _, _, _) => {
                     self.busy = false;
@@ -1748,9 +1924,7 @@ impl App {
                 if self.auth_tab == crate::app::AuthTab::Qr && self.challenge.is_none() {
                     self.begin_qr();
                 } else if self.auth_tab == crate::app::AuthTab::Phone {
-                    unsafe {
-                        SetFocus(self.edit_primary);
-                    }
+                    auth::focus(self.edit_primary);
                 }
             }
             LoginSubmit => match self.auth_tab {
@@ -1761,6 +1935,7 @@ impl App {
                     }
                 }
             },
+            OpenCaptchaBrowser => self.open_captcha_browser(),
             Remember => self.remember = !self.remember,
             Logout => {
                 if !self.busy {
@@ -1775,7 +1950,7 @@ impl App {
                     self.auth_tab = crate::app::AuthTab::Phone;
                     self.auth_stage = AuthStage::Normal;
                     self.cancel_qr();
-                    self.remember = false;
+                    self.remember = true;
                     self.more = false;
                     self.total = None;
                     self.bg_loading = false;

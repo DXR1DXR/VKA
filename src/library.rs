@@ -209,6 +209,23 @@ pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
     }
     Some(data)
 }
+pub fn decode_rect(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    reader.limits(limits);
+    let rgba = reader.decode().ok()?.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut raw = rgba.into_raw();
+    for px in raw.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Some((w, h, raw))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

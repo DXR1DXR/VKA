@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const NETWORK: &str = "Ошибка соединения с VK ID";
+const QR_API_VERSION: &str = "5.280";
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
 pub struct Challenge {
@@ -29,14 +30,43 @@ fn field(v: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| "VK ID не вернул данные для входа".to_owned())
 }
 
-fn api(method: &str, args: &[(&str, &str)]) -> Result<Value, String> {
-    let url = format!(
-        "https://api.vk.ru/method/auth.{method}?v={}&client_id={}",
-        vk::QR_API_VERSION,
+fn endpoint(method: &str) -> String {
+    format!(
+        "https://api.vk.ru/method/auth.{method}?v={QR_API_VERSION}&client_id={}",
         vk::APP_ID
-    );
-    let v = vk::vk_post(&url, args)?;
+    )
+}
+
+fn api(method: &str, args: &[(&str, &str)]) -> Result<Value, String> {
+    vk::error(vk::vk_post(&endpoint(method), args)?)
+}
+
+fn api_web(method: &str, args: &[(&str, &str)]) -> Result<Value, String> {
+    let v = vk::agent()
+        .post(&endpoint(method))
+        .header("User-Agent", WEB_UA)
+        .header("Origin", "https://id.vk.ru")
+        .send_form(args.iter().copied())
+        .map_err(|_| NETWORK.to_string())?
+        .body_mut()
+        .read_json()
+        .map_err(|_| NETWORK.to_string())?;
     vk::error(v)
+}
+
+fn allowed_next_step_url(s: &str) -> bool {
+    let Ok(u) = url::Url::parse(s) else {
+        return false;
+    };
+    u.scheme() == "https"
+        && u.port().is_none()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.host_str().is_some_and(|h| {
+            matches!(h, "login.vk.ru" | "login.vk.com" | "vk.ru" | "vk.com")
+                || h.ends_with(".vk.ru")
+                || h.ends_with(".vk.com")
+        })
 }
 
 fn encode(s: &str) -> Result<QrCode, String> {
@@ -54,16 +84,17 @@ fn encode(s: &str) -> Result<QrCode, String> {
 
 impl Challenge {
     pub fn begin(device_id: &str) -> Result<Self, String> {
-        let anon = vk::get_anonym_token(device_id, vk::QR_API_VERSION)?;
-        let v = api(
+        let anon = vk::get_anonym_token(device_id, QR_API_VERSION)?;
+        let v = api_web(
             "getAuthCode",
             &[
-                ("anonymous_token", &anon),
                 ("device_name", "VKA for Windows"),
-                ("auth_code_flow", "0"),
-                ("verification_hash", ""),
                 ("force_regenerate", "1"),
+                ("auth_code_flow", "0"),
+                ("anonymous_token", &anon),
+                ("verification_hash", ""),
                 ("is_switcher_flow", ""),
+                ("access_token", ""),
             ],
         )?;
         let link = v["auth_url"]
@@ -155,21 +186,36 @@ impl Challenge {
                         ("sid", ""),
                         ("oauth_force_hash", "0"),
                         ("is_registration", "0"),
-                        ("oauth_response_type", "silent_token"),
+                        ("oauth_response_type", ""),
                         ("vkid_oauth_hash", ""),
                         ("is_oauth_migrated_flow", "0"),
                         ("oauth_state", ""),
-                        ("to", "aHR0cHM6Ly92ay5ydS8="),
+                        ("to", "aHR0cHM6Ly92ay5jb20="),
                     ])
                     .map_err(|_| NETWORK)?
                     .body_mut()
                     .read_json()
                     .map_err(|_| NETWORK)?;
-                let token = result["access_token"]
+                if let Some(next_url) = result["data"]["next_step_url"]
                     .as_str()
-                    .or_else(|| result["data"]["access_token"].as_str())
+                    .filter(|s| allowed_next_step_url(s))
+                {
+                    let _ = vk::agent()
+                        .get(next_url)
+                        .header("User-Agent", WEB_UA)
+                        .call();
+                }
+                let token = result["data"]["access_token"]
+                    .as_str()
+                    .or_else(|| result["access_token"].as_str())
                     .filter(|s| !s.is_empty())
-                    .ok_or("VK ID не вернул токен доступа")?
+                    .ok_or_else(|| {
+                        let msg = result["error_info"]
+                            .as_str()
+                            .or_else(|| result["error_code"].as_str())
+                            .unwrap_or("VK ID не вернул токен доступа");
+                        msg.to_string()
+                    })?
                     .to_string();
                 let uid = v["user_id"].as_i64().filter(|&x| x > 0);
                 let user = vk::verify_with_id(token, uid)?;

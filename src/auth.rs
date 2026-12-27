@@ -170,6 +170,17 @@ fn hide(e: HWND) {
     }
 }
 
+pub fn focus(e: HWND) {
+    if e.is_null() {
+        return;
+    }
+    unsafe {
+        ShowWindow(e, SW_SHOW);
+        SetFocus(e);
+        SendMessageW(e, 0x00B1, usize::MAX, -1);
+    }
+}
+
 pub fn layout(a: &App) {
     let show_auth = a.page.is_vk() && a.account.is_none();
     if !show_auth {
@@ -194,6 +205,12 @@ pub fn layout(a: &App) {
         | (AuthStage::TwoFactor { .. }, _) => {
             if !a.edit_primary.is_null() {
                 place(a.edit_primary, a, inner_x, cy + 168 + 9, inner_w, 20);
+            }
+            hide(a.edit_secret);
+        }
+        (AuthStage::Captcha { .. }, _) => {
+            if !a.edit_primary.is_null() {
+                place(a.edit_primary, a, inner_x, cy + 236 + 9, inner_w, 20);
             }
             hide(a.edit_secret);
         }

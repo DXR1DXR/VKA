@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod app;
 mod auth;
+mod captcha_view;
 mod library;
 mod player;
 mod qr;

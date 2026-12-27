@@ -520,7 +520,12 @@ impl Canvas {
     }
 
     fn photo(&self, data: &[u8], x: i32, y: i32, size: i32) {
-        if data.len() != 128 * 128 * 4 {
+        self.photo_rect(data, 128, 128, x, y, size, size);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn photo_rect(&self, data: &[u8], src_w: u32, src_h: u32, x: i32, y: i32, w: i32, h: i32) {
+        if src_w == 0 || src_h == 0 || data.len() != (src_w * src_h * 4) as usize {
             return;
         }
         unsafe {
@@ -528,8 +533,8 @@ impl Canvas {
             let mut info: BITMAPINFO = std::mem::zeroed();
             let head = &mut info.bmiHeader;
             head.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            head.biWidth = 128;
-            head.biHeight = -128;
+            head.biWidth = src_w as i32;
+            head.biHeight = -(src_h as i32);
             head.biPlanes = 1;
             head.biBitCount = 32;
             SetStretchBltMode(self.dc, HALFTONE);
@@ -537,12 +542,12 @@ impl Canvas {
                 self.dc,
                 self.sp(x),
                 self.sp(y),
-                self.sp(size),
-                self.sp(size),
+                self.sp(w),
+                self.sp(h),
                 0,
                 0,
-                128,
-                128,
+                src_w as i32,
+                src_h as i32,
                 data.as_ptr().cast(),
                 &info,
                 DIB_RGB_COLORS,
@@ -828,6 +833,108 @@ impl Canvas {
                         self.p.text,
                         400,
                     );
+                }
+                return;
+            }
+            AuthStage::Captcha { challenge, .. } => {
+                let lx = cx + 44;
+                let lw = AUTH_CARD_W - 88;
+                if challenge.is_not_robot() {
+                    self.text("Проверка VK", lx, cy + 78, lw, 32, 22, self.p.text, 700);
+                    self.text_wrap(
+                        "VK требует интерактивную проверку «Я не робот» в браузере. Пройдите её — если браузер не передаст код автоматически, вставьте ссылку или success_token ниже.",
+                        lx,
+                        cy + 114,
+                        lw,
+                        48,
+                        12,
+                        self.p.muted,
+                        400,
+                    );
+                    self.btn(
+                        Action::OpenCaptchaBrowser,
+                        "Открыть проверку VK",
+                        lx,
+                        cy + 174,
+                        216,
+                        38,
+                        true,
+                    );
+                    self.text(
+                        "Или вставьте success_token / URL:",
+                        lx,
+                        cy + 218,
+                        lw,
+                        18,
+                        11,
+                        self.p.faint,
+                        400,
+                    );
+                    self.box_framed(lx, cy + 236, lw, 38, 8, self.p.surface_hi, self.p.border);
+                } else {
+                    self.text(
+                        "Проверка безопасности",
+                        lx,
+                        cy + 78,
+                        lw,
+                        32,
+                        22,
+                        self.p.text,
+                        700,
+                    );
+                    self.text(
+                        "Введите символы с картинки ниже",
+                        lx,
+                        cy + 112,
+                        lw,
+                        20,
+                        13,
+                        self.p.muted,
+                        400,
+                    );
+                    let img_w = 208;
+                    let img_h = 80;
+                    self.box_framed(lx, cy + 142, img_w, img_h, 8, 0xFFFFFF, self.p.border);
+                    if let Some((iw, ih, raw)) = &challenge.img {
+                        self.photo_rect(raw, *iw, *ih, lx, cy + 142, img_w, img_h);
+                    } else {
+                        self.text_center(
+                            "Нет картинки",
+                            lx,
+                            cy + 142,
+                            img_w,
+                            img_h,
+                            12,
+                            self.p.faint,
+                            400,
+                        );
+                    }
+                    self.box_framed(lx, cy + 236, lw, 38, 8, self.p.surface_hi, self.p.border);
+                }
+                self.btn(
+                    Action::LoginSubmit,
+                    if a.busy {
+                        "Проверка…"
+                    } else {
+                        "Подтвердить"
+                    },
+                    lx + lw - 148,
+                    cy + 290,
+                    148,
+                    36,
+                    !challenge.is_not_robot(),
+                );
+                self.btn(
+                    Action::CancelAuthStage,
+                    "Назад",
+                    lx,
+                    cy + 290,
+                    120,
+                    36,
+                    false,
+                );
+                if !a.status.is_empty() {
+                    self.text_wrap(&a.status, lx, cy + 340, lw, 56, 12, self.p.text, 400);
                 }
                 return;
             }
