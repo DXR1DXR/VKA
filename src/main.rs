@@ -609,10 +609,16 @@ fn main() {
         if !files.is_empty() {
             a.go(Page::Local);
             a.import(files);
-        } else if let Some((token, uid)) = auth::stored() {
+        } else if let Some((stored, uid)) = auth::stored() {
             a.saved = true;
             a.remember = true;
-            a.sign_in(token, uid, true);
+            a.sign_in(
+                stored.token,
+                uid,
+                stored.refresh_token,
+                stored.exchange_token,
+                true,
+            );
         }
 
         STATE.with(|s| *s.borrow_mut() = Some(a));

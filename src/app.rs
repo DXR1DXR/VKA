@@ -218,6 +218,7 @@ pub struct App {
     saving: HashSet<String>,
     pub update_busy: bool,
     pub update_status: String,
+    refreshing_auth: bool,
     generation: usize,
     playlist: Vec<usize>,
     pub api: Vec<Track>,
@@ -301,6 +302,7 @@ impl App {
             saving: HashSet::new(),
             update_busy: false,
             update_status: String::new(),
+            refreshing_auth: false,
             generation: 0,
             playlist: vec![],
             api: vec![],
@@ -484,7 +486,14 @@ impl App {
         });
     }
 
-    pub fn sign_in(&mut self, token: String, user_id: Option<i64>, remember: bool) {
+    pub fn sign_in(
+        &mut self,
+        token: String,
+        user_id: Option<i64>,
+        refresh_token: Option<String>,
+        exchange_token: Option<String>,
+        remember: bool,
+    ) {
         if self.busy {
             return;
         }
@@ -496,8 +505,12 @@ impl App {
         self.status = "Проверяю профиль VK…".into();
         let tx = self.sender.clone();
         let h = self.hwnd as usize;
+        let device_id = self.settings.device_id.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Reply::Auth(vk::verify_with_id(token, user_id), remember));
+            let _ = tx.send(Reply::Auth(
+                vk::verify_or_refresh(token, user_id, refresh_token, exchange_token, &device_id),
+                remember,
+            ));
             post(h as _, BATCH, 0, 0);
         });
     }
@@ -1060,10 +1073,12 @@ impl App {
                 }
                 Reply::Auth(Ok(a), remember) => {
                     self.busy = false;
+                    self.refreshing_auth = false;
                     self.finish_login(a, remember);
                 }
                 Reply::Auth(Err(e), _) => {
                     self.busy = false;
+                    self.refreshing_auth = false;
                     self.status = e;
                 }
                 Reply::PhoneValidated(_, Ok(vk::PhoneAuthOutcome::Ready(session))) => {
@@ -1277,6 +1292,23 @@ impl App {
                 Reply::List(_, _, offset, Err(e)) => {
                     self.busy = false;
                     self.bg_loading = false;
+                    if vk::is_expired_token_err(&e) && !self.refreshing_auth {
+                        if let Some(acc) = self.account.clone() {
+                            if acc.refresh_token.is_some() || acc.exchange_token.is_some() {
+                                self.refreshing_auth = true;
+                                self.pending_auto_next = false;
+                                self.sign_in(
+                                    acc.token.clone(),
+                                    Some(acc.id),
+                                    acc.refresh_token.clone(),
+                                    acc.exchange_token.clone(),
+                                    self.saved,
+                                );
+                                self.status = "Обновляю сессию VK…".into();
+                                continue;
+                            }
+                        }
+                    }
                     if offset == 0 || self.pending_auto_next {
                         self.status = e;
                     }

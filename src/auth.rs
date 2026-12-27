@@ -5,6 +5,14 @@ use crate::{
 use windows_sys::Win32::Security::Credentials::*;
 
 const NAME: &str = "VKA/Audio/User";
+const NAME_REFRESH: &str = "VKA/Audio/Refresh";
+const NAME_EXCHANGE: &str = "VKA/Audio/Exchange";
+
+pub struct Stored {
+    pub token: String,
+    pub refresh_token: Option<String>,
+    pub exchange_token: Option<String>,
+}
 
 pub const SIDEBAR_W: i32 = 224;
 pub const DECK_H: i32 = 88;
@@ -20,14 +28,16 @@ pub fn auth_card_origin(w: i32, h: i32) -> (i32, i32) {
     )
 }
 
-pub fn stored() -> Option<(String, Option<i64>)> {
+fn read_cred(target_name: &str) -> Option<(String, Option<i64>)> {
     unsafe {
         let mut ptr = null_mut();
-        if CredReadW(wide(NAME).as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 || ptr.is_null() {
+        if CredReadW(wide(target_name).as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0
+            || ptr.is_null()
+        {
             return None;
         }
         let c = &*ptr;
-        let token = if c.CredentialBlob.is_null() || c.CredentialBlobSize > 2048 {
+        let token = if c.CredentialBlob.is_null() || c.CredentialBlobSize > 2560 {
             None
         } else {
             let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
@@ -51,26 +61,66 @@ pub fn stored() -> Option<(String, Option<i64>)> {
     }
 }
 
-pub fn remember(a: &vk::Account) -> bool {
+fn write_cred(target_name: &str, user_name: &str, secret: &str) -> bool {
+    if secret.len() > 2560 {
+        return false;
+    }
     unsafe {
-        let mut target = wide(NAME);
-        let mut user = wide(&a.id.to_string());
+        let mut target = wide(target_name);
+        let mut user = wide(user_name);
         let mut c: CREDENTIALW = zeroed();
         c.Type = CRED_TYPE_GENERIC;
         c.Persist = CRED_PERSIST_LOCAL_MACHINE;
         c.TargetName = target.as_mut_ptr();
         c.UserName = user.as_mut_ptr();
-        c.CredentialBlob = a.token.as_ptr().cast_mut();
-        c.CredentialBlobSize = a.token.len() as u32;
+        c.CredentialBlob = secret.as_ptr().cast_mut();
+        c.CredentialBlobSize = secret.len() as u32;
         CredWriteW(&c, 0) != 0
     }
 }
 
-pub fn forget() -> bool {
+fn delete_cred(target_name: &str) -> bool {
     unsafe {
-        CredDeleteW(wide(NAME).as_ptr(), CRED_TYPE_GENERIC, 0) != 0
+        CredDeleteW(wide(target_name).as_ptr(), CRED_TYPE_GENERIC, 0) != 0
             || GetLastError() == ERROR_NOT_FOUND
     }
+}
+
+pub fn stored() -> Option<(Stored, Option<i64>)> {
+    let (token, uid) = read_cred(NAME)?;
+    let refresh_token = read_cred(NAME_REFRESH).map(|(t, _)| t);
+    let exchange_token = read_cred(NAME_EXCHANGE).map(|(t, _)| t);
+    Some((
+        Stored {
+            token,
+            refresh_token,
+            exchange_token,
+        },
+        uid,
+    ))
+}
+
+pub fn remember(a: &vk::Account) -> bool {
+    let uid = a.id.to_string();
+    let ok = write_cred(NAME, &uid, &a.token);
+    if let Some(rt) = a.refresh_token.as_deref().filter(|s| !s.is_empty()) {
+        let _ = write_cred(NAME_REFRESH, &uid, rt);
+    } else {
+        let _ = delete_cred(NAME_REFRESH);
+    }
+    if let Some(et) = a.exchange_token.as_deref().filter(|s| !s.is_empty()) {
+        let _ = write_cred(NAME_EXCHANGE, &uid, et);
+    } else {
+        let _ = delete_cred(NAME_EXCHANGE);
+    }
+    ok
+}
+
+pub fn forget() -> bool {
+    let a = delete_cred(NAME);
+    let b = delete_cred(NAME_REFRESH);
+    let c = delete_cred(NAME_EXCHANGE);
+    a && b && c
 }
 
 pub fn create_edit(h: HWND, password: bool, scale: f64) -> HWND {

@@ -218,12 +218,13 @@ impl Challenge {
                     })?
                     .to_string();
                 let uid = v["user_id"].as_i64().filter(|&x| x > 0);
-                let user = vk::verify_with_id(token, uid)?;
+                let mut user = vk::verify_with_id(token, uid)?;
                 if let Some(expected) = uid {
                     if user.id != expected {
                         return Err("Профиль не совпадает с подтверждением".into());
                     }
                 }
+                user.exchange_token = vk::fetch_exchange_token(&user.token);
                 Ok(State::Ready(user))
             }
             Some(4) => Err("Срок действия кода истёк".into()),

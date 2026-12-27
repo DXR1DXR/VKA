@@ -64,6 +64,8 @@ pub struct Account {
     pub name: String,
     pub token: String,
     pub photo: String,
+    pub refresh_token: Option<String>,
+    pub exchange_token: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,6 +331,139 @@ pub fn valid_token(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_-.~+=".contains(&c))
 }
 
+pub fn is_expired_token_err(msg: &str) -> bool {
+    msg.ends_with("VK 5") || msg.contains("VK 5/")
+}
+
+pub fn fetch_exchange_token(token: &str) -> Option<String> {
+    let v = call(
+        token,
+        "execute.getUserInfo",
+        &[
+            ("func_v", "30".into()),
+            ("androidVersion", "32".into()),
+            ("androidManufacturer", "VKA".into()),
+            ("androidModel", "VKA".into()),
+            ("needExchangeToken", "1".into()),
+        ],
+    )
+    .ok()?;
+    v["exchange_token"]
+        .as_str()
+        .or_else(|| v["profile"]["exchange_token"].as_str())
+        .filter(|s| valid_token(s))
+        .map(str::to_owned)
+}
+
+fn parse_refreshed_token(v: &Value) -> Option<String> {
+    let first = v["success"].as_array()?.first()?;
+    first["access_token"]["token"]
+        .as_str()
+        .or_else(|| first["access_token"].as_str())
+        .filter(|s| valid_token(s))
+        .map(str::to_owned)
+}
+
+pub fn refresh_with_exchange(exchange_token: &str) -> Result<String, String> {
+    let v = error(vk_post(
+        "https://api.vk.ru/method/auth.refreshTokens",
+        &[
+            ("exchange_tokens", exchange_token),
+            ("scope", "all"),
+            ("initiator", "expired_token"),
+            ("active_index", "0"),
+            ("api_id", APP_ID),
+            ("client_id", APP_ID),
+            ("client_secret", CLIENT_SECRET),
+            ("v", API_VERSION),
+            ("lang", "ru"),
+        ],
+    )?)?;
+    parse_refreshed_token(&v).ok_or_else(|| "VK не вернул новый токен доступа".into())
+}
+
+pub fn refresh_with_oauth(
+    refresh_token: &str,
+    device_id: &str,
+) -> Result<(String, Option<String>), String> {
+    let obj = vk_post(
+        "https://api.vk.ru/oauth/token",
+        &[
+            ("device_id", device_id),
+            ("device_os", "android"),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", APP_ID),
+            ("client_secret", CLIENT_SECRET),
+            ("v", API_VERSION),
+            ("lang", "ru"),
+        ],
+    )?;
+    if let Some(err) = obj.get("error") {
+        let msg = obj["error_description"]
+            .as_str()
+            .or_else(|| err["error_msg"].as_str())
+            .or_else(|| err.as_str())
+            .unwrap_or("Не удалось обновить токен VK");
+        return Err(msg.to_string());
+    }
+    let token = obj["access_token"]
+        .as_str()
+        .filter(|s| valid_token(s))
+        .map(str::to_owned)
+        .ok_or_else(|| "VK не вернул новый токен доступа".to_string())?;
+    let next_refresh = obj["refresh_token"]
+        .as_str()
+        .filter(|s| valid_token(s))
+        .map(str::to_owned);
+    Ok((token, next_refresh))
+}
+
+pub fn refresh_session(
+    refresh_token: Option<&str>,
+    exchange_token: Option<&str>,
+    device_id: &str,
+) -> Result<(String, Option<String>), String> {
+    if let Some(et) = exchange_token.filter(|s| valid_token(s)) {
+        if let Ok(new_token) = refresh_with_exchange(et) {
+            return Ok((new_token, refresh_token.map(str::to_owned)));
+        }
+    }
+    if let Some(rt) = refresh_token.filter(|s| valid_token(s)) {
+        let (new_token, next_rt) = refresh_with_oauth(rt, device_id)?;
+        return Ok((new_token, next_rt.or_else(|| Some(rt.to_owned()))));
+    }
+    Err("Недействительный токен. Войдите заново · VK 5".into())
+}
+
+pub fn verify_or_refresh(
+    token: String,
+    user_id: Option<i64>,
+    refresh_token: Option<String>,
+    exchange_token: Option<String>,
+    device_id: &str,
+) -> Result<Account, String> {
+    match verify_with_id(token, user_id) {
+        Ok(mut acc) => {
+            acc.refresh_token = refresh_token;
+            acc.exchange_token = exchange_token.or_else(|| fetch_exchange_token(&acc.token));
+            Ok(acc)
+        }
+        Err(e) if is_expired_token_err(&e) => {
+            let (new_token, next_rt) = refresh_session(
+                refresh_token.as_deref(),
+                exchange_token.as_deref(),
+                device_id,
+            )?;
+            let mut acc = verify_with_id(new_token, user_id)?;
+            acc.refresh_token = next_rt;
+            acc.exchange_token = exchange_token.or_else(|| fetch_exchange_token(&acc.token));
+            Ok(acc)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn verify_with_id(token: String, user_id: Option<i64>) -> Result<Account, String> {
     if !valid_token(&token) {
         return Err("Нужен токен доступа VK. Пароль и ссылки не подходят.".into());
@@ -386,6 +521,8 @@ pub fn verify_with_id(token: String, user_id: Option<i64>) -> Result<Account, St
             name,
             token,
             photo,
+            refresh_token: None,
+            exchange_token: None,
         });
     }
     let info = call(&token, "account.getProfileInfo", &[])?;
@@ -411,6 +548,8 @@ pub fn verify_with_id(token: String, user_id: Option<i64>) -> Result<Account, St
         name,
         token,
         photo,
+        refresh_token: None,
+        exchange_token: None,
     })
 }
 
@@ -712,7 +851,13 @@ fn complete_without_password(
         .filter(|s| !s.is_empty())
         .ok_or("VK не вернул токен доступа")?;
     let uid = obj["user_id"].as_i64();
-    verify_with_id(token.to_string(), uid)
+    let mut acc = verify_with_id(token.to_string(), uid)?;
+    acc.refresh_token = obj["refresh_token"]
+        .as_str()
+        .filter(|s| valid_token(s))
+        .map(str::to_owned);
+    acc.exchange_token = fetch_exchange_token(&acc.token);
+    Ok(acc)
 }
 
 pub fn verify_otp(
@@ -817,7 +962,12 @@ pub fn login_password(
         .filter(|s| !s.is_empty())
         .ok_or("VK не вернул токен доступа")?;
     let uid = obj["user_id"].as_i64();
-    let account = verify_with_id(token.to_string(), uid)?;
+    let mut account = verify_with_id(token.to_string(), uid)?;
+    account.refresh_token = obj["refresh_token"]
+        .as_str()
+        .filter(|s| valid_token(s))
+        .map(str::to_owned);
+    account.exchange_token = fetch_exchange_token(&account.token);
     Ok(LoginOutcome::Ready(account))
 }
 
@@ -1577,6 +1727,40 @@ mod tests {
             parsed.tracks[0].album,
             Some(Section::FriendAudio { id: 42, .. })
         ));
+    }
+
+    #[test]
+    fn expired_and_refresh_parse() {
+        assert!(is_expired_token_err(
+            "Недействительный токен. Войдите заново · VK 5"
+        ));
+        assert!(is_expired_token_err(
+            "Недействительный токен. Войдите заново · VK 5/111"
+        ));
+        assert!(!is_expired_token_err("Ошибка · VK 50"));
+        assert!(!is_expired_token_err("Ошибка · VK 15/1133"));
+
+        let nested = json!({
+            "success": [{
+                "access_token": {
+                    "token": "vk1.a.aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+            }]
+        });
+        assert_eq!(
+            parse_refreshed_token(&nested).as_deref(),
+            Some("vk1.a.aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        let flat = json!({
+            "success": [{
+                "access_token": "vk1.a.bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }]
+        });
+        assert_eq!(
+            parse_refreshed_token(&flat).as_deref(),
+            Some("vk1.a.bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
     }
 
     #[test]
