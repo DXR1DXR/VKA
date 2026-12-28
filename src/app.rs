@@ -134,6 +134,7 @@ enum Reply {
     QrValidate(u64, Result<bool, String>),
     Local(Vec<Track>),
     Auth(Result<vk::Account, String>, bool),
+    AuthRefreshed(Result<vk::Account, String>),
     PhoneValidated(String, Result<vk::PhoneAuthOutcome, String>),
     CaptchaToken(u64, Result<String, String>),
     OtpSent(
@@ -219,6 +220,8 @@ pub struct App {
     pub update_busy: bool,
     pub update_status: String,
     refreshing_auth: bool,
+    pending_refresh_list: Option<(vk::Section, usize)>,
+    pending_refresh_queue: bool,
     generation: usize,
     playlist: Vec<usize>,
     pub api: Vec<Track>,
@@ -303,6 +306,8 @@ impl App {
             update_busy: false,
             update_status: String::new(),
             refreshing_auth: false,
+            pending_refresh_list: None,
+            pending_refresh_queue: false,
             generation: 0,
             playlist: vec![],
             api: vec![],
@@ -992,6 +997,49 @@ impl App {
         }
     }
 
+    fn try_refresh_auth(
+        &mut self,
+        retry_list: Option<(vk::Section, usize)>,
+        retry_queue: bool,
+    ) -> bool {
+        let Some(acc) = self.account.clone() else {
+            return false;
+        };
+        if acc.refresh_token.is_none() && acc.exchange_token.is_none() {
+            return false;
+        }
+        if let Some(item) = retry_list {
+            self.pending_refresh_list = Some(item);
+        }
+        if retry_queue {
+            self.pending_refresh_queue = true;
+        }
+        if self.refreshing_auth {
+            return true;
+        }
+        self.refreshing_auth = true;
+        let device_id = self.settings.device_id.clone();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        let id = Some(acc.id);
+        let rt = acc.refresh_token.clone();
+        let et = acc.exchange_token.clone();
+        std::thread::spawn(move || {
+            let res = vk::refresh_session(rt.as_deref(), et.as_deref(), &device_id).and_then(
+                |(new_token, next_rt)| {
+                    let mut next_acc = vk::verify_with_id(new_token, id)?;
+                    next_acc.refresh_token = next_rt;
+                    next_acc.exchange_token =
+                        et.or_else(|| vk::fetch_exchange_token(&next_acc.token));
+                    Ok(next_acc)
+                },
+            );
+            let _ = tx.send(Reply::AuthRefreshed(res));
+            post(h as _, BATCH, 0, 0);
+        });
+        true
+    }
+
     pub fn results(&mut self) {
         while let Ok(reply) = self.receiver.try_recv() {
             match reply {
@@ -1019,7 +1067,13 @@ impl App {
                         self.added_vk.insert(path);
                         self.status = "Трек добавлен в «Мою музыку»".into();
                     }
-                    Err(e) => self.status = e,
+                    Err(e) => {
+                        if vk::is_expired_token_err(&e) && self.try_refresh_auth(None, false) {
+                            self.status = "Обновляю сессию VK…".into();
+                        } else {
+                            self.status = e;
+                        }
+                    }
                 },
                 Reply::QrStart(id, _) | Reply::QrCheck(id, _) | Reply::QrValidate(id, _)
                     if id != self.qr_id => {}
@@ -1080,6 +1134,35 @@ impl App {
                     self.busy = false;
                     self.refreshing_auth = false;
                     self.status = e;
+                }
+                Reply::AuthRefreshed(Ok(a)) => {
+                    self.refreshing_auth = false;
+                    if self.saved && !auth::remember(&a) {
+                        self.saved = false;
+                    }
+                    self.account = Some(Arc::new(a));
+                    self.status.clear();
+                    let retry_list = self.pending_refresh_list.take();
+                    let retry_queue = std::mem::take(&mut self.pending_refresh_queue);
+                    if let Some((section, offset)) = retry_list {
+                        self.load_opts(section, offset > 0, true);
+                    }
+                    if retry_queue {
+                        self.maybe_prefetch_queue();
+                    }
+                }
+                Reply::AuthRefreshed(Err(e)) => {
+                    self.refreshing_auth = false;
+                    self.pending_refresh_list = None;
+                    self.pending_refresh_queue = false;
+                    self.status = e;
+                    if self.pending_auto_next {
+                        self.pending_auto_next = false;
+                        self.playing = false;
+                        self.pos = 0.0;
+                        self.audio.send(Command::Seek(0.0));
+                        self.audio.send(Command::Poll);
+                    }
                 }
                 Reply::PhoneValidated(_, Ok(vk::PhoneAuthOutcome::Ready(session))) => {
                     self.busy = false;
@@ -1289,25 +1372,14 @@ impl App {
                     }
                 }
                 Reply::List(gen, _, _, _) if gen != self.load_gen => {}
-                Reply::List(_, _, offset, Err(e)) => {
+                Reply::List(_, section, offset, Err(e)) => {
                     self.busy = false;
                     self.bg_loading = false;
-                    if vk::is_expired_token_err(&e) && !self.refreshing_auth {
-                        if let Some(acc) = self.account.clone() {
-                            if acc.refresh_token.is_some() || acc.exchange_token.is_some() {
-                                self.refreshing_auth = true;
-                                self.pending_auto_next = false;
-                                self.sign_in(
-                                    acc.token.clone(),
-                                    Some(acc.id),
-                                    acc.refresh_token.clone(),
-                                    acc.exchange_token.clone(),
-                                    self.saved,
-                                );
-                                self.status = "Обновляю сессию VK…".into();
-                                continue;
-                            }
-                        }
+                    if vk::is_expired_token_err(&e)
+                        && self.try_refresh_auth(Some((section, offset)), false)
+                    {
+                        self.status = "Обновляю сессию VK…".into();
+                        continue;
                     }
                     if offset == 0 || self.pending_auto_next {
                         self.status = e;
@@ -1372,6 +1444,10 @@ impl App {
                 Reply::QueueList(gen, _, _, _) if gen != self.active_gen => {}
                 Reply::QueueList(_, _, _, Err(e)) => {
                     self.active_loading = false;
+                    if vk::is_expired_token_err(&e) && self.try_refresh_auth(None, true) {
+                        self.status = "Обновляю сессию VK…".into();
+                        continue;
+                    }
                     if self.pending_auto_next {
                         self.pending_auto_next = false;
                         self.playing = false;
@@ -1986,6 +2062,9 @@ impl App {
                     self.more = false;
                     self.total = None;
                     self.bg_loading = false;
+                    self.refreshing_auth = false;
+                    self.pending_refresh_list = None;
+                    self.pending_refresh_queue = false;
                     self.section = vk::Section::Mine;
                     self.saved = !auth::forget();
                     self.go(crate::app::Page::VkMine);

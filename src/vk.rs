@@ -267,6 +267,7 @@ pub(crate) fn error(value: Value) -> Result<Value, String> {
         let text = e["error_text"].as_str().filter(|s| !s.is_empty());
         let msg = match n {
             5 => "Недействительный токен. Войдите заново",
+            1117 => "Срок действия токена истёк",
             6 => "Слишком много запросов. Повторите позже",
             14 => "VK запросил капчу",
             17 => "VK требует подтверждение аккаунта",
@@ -332,7 +333,10 @@ pub fn valid_token(s: &str) -> bool {
 }
 
 pub fn is_expired_token_err(msg: &str) -> bool {
-    msg.ends_with("VK 5") || msg.contains("VK 5/")
+    msg.ends_with("VK 5")
+        || msg.contains("VK 5/")
+        || msg.ends_with("VK 1117")
+        || msg.contains("VK 1117/")
 }
 
 pub fn fetch_exchange_token(token: &str) -> Option<String> {
@@ -1737,7 +1741,12 @@ mod tests {
         assert!(is_expired_token_err(
             "Недействительный токен. Войдите заново · VK 5/111"
         ));
+        assert!(is_expired_token_err("Срок действия токена истёк · VK 1117"));
+        assert!(is_expired_token_err(
+            "Срок действия токена истёк · VK 1117/100"
+        ));
         assert!(!is_expired_token_err("Ошибка · VK 50"));
+        assert!(!is_expired_token_err("Ошибка · VK 11170"));
         assert!(!is_expired_token_err("Ошибка · VK 15/1133"));
 
         let nested = json!({
