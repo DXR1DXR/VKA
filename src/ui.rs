@@ -1,13 +1,56 @@
 use crate::{
-    app::{Action, App, AuthStage, AuthTab, Page},
-    auth::{AUTH_CARD_H, AUTH_CARD_W, DECK_H, SIDEBAR_W},
+    app::{Action, App, AuthStage, AuthTab, Modal, Page},
+    auth::{AUTH_CARD_H, AUTH_CARD_W, DECK_H, MODAL_H, MODAL_W, SIDEBAR_W},
+    lyrics,
     queue::RepeatMode,
-    settings::{Palette, Theme},
+    settings::{self, Palette, Theme},
+    stats,
     vk::Section,
     wide,
 };
-use std::ptr::null_mut;
+use std::{ptr::null_mut, sync::OnceLock};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*};
+
+static APP_ICON_BYTES: &[u8] = include_bytes!("../assets/vka.ico");
+
+fn app_logo() -> Option<&'static (u32, u32, Vec<u8>)> {
+    static LOGO: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        if APP_ICON_BYTES.len() < 6 {
+            return None;
+        }
+        let count = u16::from_le_bytes([APP_ICON_BYTES[4], APP_ICON_BYTES[5]]) as usize;
+        let mut best: Option<(u32, usize, usize)> = None;
+        for i in 0..count {
+            let off = 6 + i * 16;
+            if off + 16 > APP_ICON_BYTES.len() {
+                break;
+            }
+            let w = if APP_ICON_BYTES[off] == 0 {
+                256
+            } else {
+                APP_ICON_BYTES[off] as u32
+            };
+            let sz =
+                u32::from_le_bytes(APP_ICON_BYTES[off + 8..off + 12].try_into().ok()?) as usize;
+            let data_off =
+                u32::from_le_bytes(APP_ICON_BYTES[off + 12..off + 16].try_into().ok()?) as usize;
+            if data_off + sz <= APP_ICON_BYTES.len()
+                && APP_ICON_BYTES[data_off..data_off + sz].starts_with(b"\x89PNG")
+                && best.is_none_or(|(bw, _, _)| w > bw)
+            {
+                best = Some((w, data_off, sz));
+            }
+        }
+        let (_, data_off, sz) = best?;
+        let img = image::load_from_memory(&APP_ICON_BYTES[data_off..data_off + sz])
+            .ok()?
+            .into_rgba8();
+        let (w, h) = img.dimensions();
+        Some((w, h, img.into_raw()))
+    })
+    .as_ref()
+}
 
 fn color_ref(c: u32) -> u32 {
     ((c & 255) << 16) | (c & 65280) | (c >> 16)
@@ -523,6 +566,106 @@ impl Canvas {
         self.photo_rect(data, 128, 128, x, y, size, size);
     }
 
+    fn photo_rgba(&self, rgba: &[u8], src_w: u32, src_h: u32, x: i32, y: i32, w: i32, h: i32) {
+        if src_w == 0
+            || src_h == 0
+            || w <= 0
+            || h <= 0
+            || rgba.len() != (src_w * src_h * 4) as usize
+        {
+            return;
+        }
+        unsafe {
+            GdiFlush();
+        }
+        let x0 = self.sp(x);
+        let y0 = self.sp(y);
+        let dw = self.sp(w).max(1);
+        let dh = self.sp(h).max(1);
+        let min_x = x0.max(self.clip.left);
+        let max_x = (x0 + dw).min(self.clip.right);
+        let min_y = y0.max(self.clip.top);
+        let max_y = (y0 + dh).min(self.clip.bottom);
+
+        for py in min_y..max_y {
+            let v = ((py - y0) as f32 + 0.5) / (dh as f32) * (src_h as f32) - 0.5;
+            let sy0 = (v.floor() as i32).clamp(0, src_h as i32 - 1) as usize;
+            let sy1 = (sy0 + 1).min(src_h as usize - 1);
+            let fy = (v - sy0 as f32).clamp(0.0, 1.0);
+            let row = (py as usize) * (self.pw as usize);
+            for px in min_x..max_x {
+                let u = ((px - x0) as f32 + 0.5) / (dw as f32) * (src_w as f32) - 0.5;
+                let sx0 = (u.floor() as i32).clamp(0, src_w as i32 - 1) as usize;
+                let sx1 = (sx0 + 1).min(src_w as usize - 1);
+                let fx = (u - sx0 as f32).clamp(0.0, 1.0);
+
+                let i00 = (sy0 * src_w as usize + sx0) * 4;
+                let i10 = (sy0 * src_w as usize + sx1) * 4;
+                let i01 = (sy1 * src_w as usize + sx0) * 4;
+                let i11 = (sy1 * src_w as usize + sx1) * 4;
+
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let a = (rgba[i00 + 3] as f32 * w00
+                    + rgba[i10 + 3] as f32 * w10
+                    + rgba[i01 + 3] as f32 * w01
+                    + rgba[i11 + 3] as f32 * w11)
+                    / 255.0;
+                if a <= 0.002 {
+                    continue;
+                }
+                let r = (rgba[i00] as f32 * w00
+                    + rgba[i10] as f32 * w10
+                    + rgba[i01] as f32 * w01
+                    + rgba[i11] as f32 * w11) as u32;
+                let g = (rgba[i00 + 1] as f32 * w00
+                    + rgba[i10 + 1] as f32 * w10
+                    + rgba[i01 + 1] as f32 * w01
+                    + rgba[i11 + 1] as f32 * w11) as u32;
+                let b = (rgba[i00 + 2] as f32 * w00
+                    + rgba[i10 + 2] as f32 * w10
+                    + rgba[i01 + 2] as f32 * w01
+                    + rgba[i11 + 2] as f32 * w11) as u32;
+                let src = ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+                unsafe {
+                    let dst = self.pixels.add(row + px as usize);
+                    *dst = blend_px(*dst, src, a);
+                }
+            }
+        }
+    }
+
+    fn dim_rect(&self, x: i32, y: i32, w: i32, h: i32, c: u32, alpha: f32) {
+        unsafe {
+            GdiFlush();
+        }
+        let min_x = self.sp(x).max(self.clip.left);
+        let max_x = self.sp(x + w).min(self.clip.right);
+        let min_y = self.sp(y).max(self.clip.top);
+        let max_y = self.sp(y + h).min(self.clip.bottom);
+        for py in min_y..max_y {
+            let row = (py as usize) * (self.pw as usize);
+            for px in min_x..max_x {
+                unsafe {
+                    let p = self.pixels.add(row + px as usize);
+                    *p = blend_px(*p, c, alpha);
+                }
+            }
+        }
+    }
+
+    fn draw_app_icon(&self, x: i32, y: i32, size: i32) {
+        if let Some((iw, ih, rgba)) = app_logo() {
+            self.photo_rgba(rgba, *iw, *ih, x, y, size, size);
+        } else {
+            self.fill(x, y, size, size, (size / 4).max(6), 0x080808);
+            self.icon("\u{e8d6}", x, y, size, size / 2, 0xF5F5F5);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn photo_rect(&self, data: &[u8], src_w: u32, src_h: u32, x: i32, y: i32, w: i32, h: i32) {
         if src_w == 0 || src_h == 0 || data.len() != (src_w * src_h * 4) as usize {
@@ -561,8 +704,7 @@ impl Canvas {
         self.fill(0, 0, SIDEBAR_W, h, 0, self.p.sidebar);
         self.vline(SIDEBAR_W - 1, 0, h, self.p.border_soft);
 
-        self.fill(18, 18, 34, 34, 8, 0x050505);
-        self.icon("\u{e8d6}", 18, 18, 34, 17, 0xF5F5F5);
+        self.draw_app_icon(18, 18, 34);
         self.text("VKA", 62, 16, 120, 22, 17, self.p.text, 700);
         self.text("vkaudio", 62, 36, 120, 16, 11, self.p.faint, 400);
 
@@ -586,6 +728,7 @@ impl Canvas {
         for (page, icon, title) in [
             (Page::Local, "\u{e8f1}", "Медиатека"),
             (Page::Liked, "\u{eb51}", "Избранное"),
+            (Page::Stats, "\u{e9d9}", "Статистика"),
         ] {
             self.nav_item(page, icon, title, y, a.page == page);
             y += 34;
@@ -1191,21 +1334,19 @@ impl Canvas {
     fn header(&mut self, a: &App) {
         let left = SIDEBAR_W + 28;
         let right = a.w - 24;
-        let header_h = if a.page == Page::Settings {
-            96
-        } else {
-            a.top()
-        };
+        let no_search = matches!(a.page, Page::Settings | Page::Stats);
+        let header_h = if no_search { 96 } else { a.top() };
         self.fill(SIDEBAR_W, 0, a.w - SIDEBAR_W, header_h, 0, self.p.bg);
 
         let has_back = a.page.is_vk()
             && matches!(
                 a.section,
-                Section::Album { .. } | Section::FriendAudio { .. }
+                Section::Album { .. } | Section::FriendAudio { .. } | Section::Similar { .. }
             );
 
         let title = match a.page {
             Page::Settings => "Настройки".to_string(),
+            Page::Stats => "Статистика".to_string(),
             Page::Local => "Медиатека".to_string(),
             Page::Liked => "Избранное".to_string(),
             Page::VkSearch => "Поиск VK".to_string(),
@@ -1217,11 +1358,15 @@ impl Canvas {
             self.icon_btn(Action::Back, "\u{e72b}", left - 4, 24, 34, 15, self.p.text);
             tx += 38;
         }
-        let title_w = (right - tx - if a.page == Page::Settings { 20 } else { 270 }).max(160);
+        let title_w = (right - tx - if no_search { 140 } else { 270 }).max(160);
         self.text(&title, tx, 20, title_w, 38, 26, self.p.text, 700);
 
         let subtitle = match a.page {
             Page::Settings => "Оформление, поведение и данные приложения".to_string(),
+            Page::Stats => format!(
+                "Локальная история прослушиваний · {}",
+                stats::format_duration_human(a.stats.total_listen_secs)
+            ),
             Page::Local => format!("Локальных треков: {}", a.shown.len()),
             Page::Liked => format!("В избранном: {}", a.shown.len()),
             Page::VkSearch => {
@@ -1249,7 +1394,19 @@ impl Canvas {
         };
         self.text(&subtitle, tx, 58, title_w, 20, 12, self.p.muted, 400);
 
-        if a.page != Page::Settings {
+        if a.page == Page::Stats && (a.stats.total_plays > 0 || a.stats.total_listen_secs > 0) {
+            self.btn(
+                Action::ResetStats,
+                "Сбросить",
+                right - 104,
+                30,
+                104,
+                32,
+                false,
+            );
+        }
+
+        if !no_search {
             let search_w = 248;
             let search_x = right - search_w;
             let search_y = 22;
@@ -1308,6 +1465,42 @@ impl Canvas {
                 {
                     self.btn(Action::PlayAll, "Слушать", ax, 82, 98, 28, true);
                     ax += 108;
+                }
+                if a.section == Section::Playlists {
+                    self.btn(
+                        Action::OpenCreatePlaylist,
+                        "Создать плейлист",
+                        ax,
+                        82,
+                        152,
+                        28,
+                        true,
+                    );
+                    ax += 162;
+                }
+                if let Section::Album { owner, id, .. } = a.section {
+                    if a.account.as_ref().is_some_and(|acc| acc.id == owner) {
+                        self.btn(
+                            Action::OpenRenamePlaylist(owner, id),
+                            "Переименовать",
+                            ax,
+                            82,
+                            126,
+                            28,
+                            false,
+                        );
+                        ax += 134;
+                        self.btn(
+                            Action::OpenDeletePlaylist(owner, id),
+                            "Удалить",
+                            ax,
+                            82,
+                            84,
+                            28,
+                            false,
+                        );
+                        ax += 92;
+                    }
                 }
                 if a.page != Page::VkSearch || !a.query.trim().is_empty() {
                     self.btn(Action::Refresh, "Обновить", ax, 82, 94, 28, false);
@@ -1434,14 +1627,14 @@ impl Canvas {
             "Тема оформления",
             left + 18,
             y + 16,
-            220,
+            200,
             28,
             14,
             self.p.text,
             500,
         );
-        let mut tx = left + card_w - 252;
-        for theme in [Theme::Graphite, Theme::Obsidian, Theme::Paper] {
+        let mut tx = left + card_w - 336;
+        for theme in [Theme::Graphite, Theme::Obsidian, Theme::Paper, Theme::Light] {
             let active = a.settings.theme == theme;
             self.btn(
                 Action::SetTheme(theme),
@@ -1452,7 +1645,7 @@ impl Canvas {
                 28,
                 active,
             );
-            tx += 80;
+            tx += 81;
         }
         self.hline(left + 18, y + 54, card_w - 36, self.p.border_soft);
         self.settings_toggle_row(
@@ -1475,7 +1668,7 @@ impl Canvas {
         y += 172;
 
         y = self.section_heading("ВОСПРОИЗВЕДЕНИЕ И ПОВЕДЕНИЕ", left, y);
-        self.box_framed(left, y, card_w, 288, 10, self.p.surface, self.p.border);
+        self.box_framed(left, y, card_w, 480, 10, self.p.surface, self.p.border);
         self.text(
             "Шаг перемотки стрелками",
             left + 18,
@@ -1496,55 +1689,103 @@ impl Canvas {
             28,
             false,
         );
-        self.hline(left + 18, y + 52, card_w - 36, self.p.border_soft);
-        self.settings_toggle_row(
-            left,
-            y + 54,
-            card_w,
-            "Сворачивать в трей при закрытии окна",
-            a.settings.hide_to_tray_on_close,
-            Action::ToggleHideToTray,
+        self.hline(left + 18, y + 50, card_w - 36, self.p.border_soft);
+        self.text(
+            "Скорость воспроизведения",
+            left + 18,
+            y + 61,
+            280,
+            28,
+            14,
+            self.p.text,
+            500,
         );
-        self.hline(left + 18, y + 100, card_w - 36, self.p.border_soft);
-        self.settings_toggle_row(
-            left,
-            y + 102,
-            card_w,
-            "Запускать вместе с Windows",
-            a.settings.autostart,
-            Action::ToggleAutostart,
+        let speed_label = settings::format_rate(a.settings.playback_rate);
+        self.btn(
+            Action::CycleSpeed,
+            &speed_label,
+            left + card_w - 102,
+            y + 61,
+            84,
+            28,
+            (a.settings.playback_rate - 1.0).abs() > 0.01,
         );
-        self.hline(left + 18, y + 148, card_w - 36, self.p.border_soft);
+        self.hline(left + 18, y + 98, card_w - 36, self.p.border_soft);
         self.settings_toggle_row(
             left,
-            y + 150,
+            y + 100,
             card_w,
-            "Восстанавливать последний локальный трек",
-            a.settings.restore_last_track,
-            Action::ToggleRestoreLast,
+            "Нормализация громкости (ReplayGain)",
+            a.settings.normalize_volume,
+            Action::ToggleNormalize,
+        );
+        self.hline(left + 18, y + 146, card_w - 36, self.p.border_soft);
+        self.settings_toggle_row(
+            left,
+            y + 148,
+            card_w,
+            "Трансляция текущего трека в статус VK",
+            a.settings.vk_broadcast,
+            Action::ToggleVkBroadcast,
         );
         self.hline(left + 18, y + 194, card_w - 36, self.p.border_soft);
         self.settings_toggle_row(
             left,
             y + 196,
             card_w,
+            "Discord Rich Presence (статус в Discord)",
+            a.settings.discord_rpc,
+            Action::ToggleDiscordRpc,
+        );
+        self.hline(left + 18, y + 242, card_w - 36, self.p.border_soft);
+        self.settings_toggle_row(
+            left,
+            y + 244,
+            card_w,
+            "Сворачивать в трей при закрытии окна",
+            a.settings.hide_to_tray_on_close,
+            Action::ToggleHideToTray,
+        );
+        self.hline(left + 18, y + 290, card_w - 36, self.p.border_soft);
+        self.settings_toggle_row(
+            left,
+            y + 292,
+            card_w,
+            "Запускать вместе с Windows",
+            a.settings.autostart,
+            Action::ToggleAutostart,
+        );
+        self.hline(left + 18, y + 338, card_w - 36, self.p.border_soft);
+        self.settings_toggle_row(
+            left,
+            y + 340,
+            card_w,
+            "Восстанавливать последний локальный трек",
+            a.settings.restore_last_track,
+            Action::ToggleRestoreLast,
+        );
+        self.hline(left + 18, y + 386, card_w - 36, self.p.border_soft);
+        self.settings_toggle_row(
+            left,
+            y + 388,
+            card_w,
             "Автосохранение треков в медиатеку",
             a.settings.auto_save_tracks,
             Action::ToggleAutoSave,
         );
-        self.hline(left + 18, y + 240, card_w - 36, self.p.border_soft);
+        self.hline(left + 18, y + 434, card_w - 36, self.p.border_soft);
         self.settings_toggle_row(
             left,
-            y + 242,
+            y + 436,
             card_w,
             "Автопроверка и установка обновлений",
             a.settings.auto_update,
             Action::ToggleAutoUpdate,
         );
-        y += 308;
+        y += 500;
 
         y = self.section_heading("ДАННЫЕ И О ПРОГРАММЕ", left, y);
-        self.box_framed(left, y, card_w, 72, 10, self.p.surface, self.p.border);
+        self.box_framed(left, y, card_w, 168, 10, self.p.surface, self.p.border);
         let about = format!("VKA {}  ·  Rust / Win32 / GDI", env!("CARGO_PKG_VERSION"));
         self.text(&about, left + 18, y + 15, 300, 22, 14, self.p.text, 600);
         let info_line = if !a.update_status.is_empty() {
@@ -1593,6 +1834,46 @@ impl Canvas {
             y + 20,
             108,
             32,
+            false,
+        );
+        self.hline(left + 18, y + 72, card_w - 36, self.p.border_soft);
+        self.text(
+            "Нравится VKA? Поставьте звёздочку на GitHub ★",
+            left + 18,
+            y + 83,
+            card_w - 160,
+            28,
+            13,
+            self.p.text,
+            500,
+        );
+        self.btn(
+            Action::OpenGithubRepo,
+            "GitHub ★",
+            left + card_w - 124,
+            y + 82,
+            108,
+            28,
+            true,
+        );
+        self.hline(left + 18, y + 120, card_w - 36, self.p.border_soft);
+        self.text(
+            "Нашли проблему? Оставьте issue на GitHub",
+            left + 18,
+            y + 131,
+            card_w - 160,
+            28,
+            13,
+            self.p.muted,
+            400,
+        );
+        self.btn(
+            Action::OpenGithubIssues,
+            "Оставить issue",
+            left + card_w - 134,
+            y + 130,
+            118,
+            28,
             false,
         );
 
@@ -1885,6 +2166,16 @@ impl Canvas {
                             13,
                             if added { self.p.text } else { self.p.muted },
                         );
+                    } else {
+                        self.icon_btn(
+                            Action::DeleteVkTrack(i),
+                            "\u{e74d}",
+                            left + width - 48,
+                            y + (rh - 4 - 32) / 2,
+                            32,
+                            13,
+                            self.p.faint,
+                        );
                     }
                 } else {
                     let liked = a.library.liked.contains(&t.path);
@@ -1932,6 +2223,552 @@ impl Canvas {
         }
     }
 
+    fn stats_page(&mut self, a: &App) {
+        let left = SIDEBAR_W + 28;
+        let card_w = (a.w - left - 32).min(760);
+
+        if a.stats.total_plays == 0 && a.stats.total_listen_secs == 0 {
+            let cy = (96 + a.h - DECK_H) / 2 - 28;
+            self.text_center(
+                "Пока нет статистики",
+                SIDEBAR_W,
+                cy,
+                a.w - SIDEBAR_W,
+                32,
+                20,
+                self.p.text,
+                700,
+            );
+            self.text_center(
+                "Послушайте несколько треков — здесь появятся топ треков, артистов и история",
+                SIDEBAR_W + 40,
+                cy + 36,
+                a.w - SIDEBAR_W - 80,
+                24,
+                13,
+                self.p.muted,
+                400,
+            );
+            return;
+        }
+
+        let mut y = 112 - a.stats_scroll;
+        let top_artists = a.stats.top_artists(8);
+        let fav_artist = top_artists
+            .first()
+            .map(|(n, _, _)| n.as_str())
+            .unwrap_or("—");
+
+        // 4 KPI summary cards
+        let gap = 10;
+        let kpi_w = (card_w - gap * 3) / 4;
+        let kpis = [
+            ("ПРОСЛУШИВАНИЙ", a.stats.total_plays.to_string()),
+            (
+                "ВРЕМЯ",
+                stats::format_duration_human(a.stats.total_listen_secs),
+            ),
+            ("УНИКАЛЬНЫХ ТРЕКОВ", a.stats.tracks.len().to_string()),
+            ("ЛЮБИМЫЙ АРТИСТ", fav_artist.to_string()),
+        ];
+        for (idx, (label, val)) in kpis.iter().enumerate() {
+            let kx = left + idx as i32 * (kpi_w + gap);
+            self.box_framed(kx, y, kpi_w, 74, 10, self.p.surface, self.p.border);
+            self.text(
+                label,
+                kx + 14,
+                y + 12,
+                kpi_w - 28,
+                16,
+                10,
+                self.p.faint,
+                700,
+            );
+            self.text(val, kx + 14, y + 34, kpi_w - 28, 28, 17, self.p.text, 700);
+        }
+        y += 96;
+
+        let top_tracks = a.stats.top_tracks(10);
+        if !top_tracks.is_empty() {
+            y = self.section_heading("ТОП ТРЕКОВ", left, y);
+            let h = top_tracks.len() as i32 * 40 + 8;
+            self.box_framed(left, y, card_w, h, 10, self.p.surface, self.p.border);
+            let max_plays = top_tracks[0].plays.max(1) as f64;
+            for (idx, st) in top_tracks.iter().enumerate() {
+                let ry = y + 4 + idx as i32 * 40;
+                if idx > 0 {
+                    self.hline(left + 16, ry, card_w - 32, self.p.border_soft);
+                }
+                self.text_center(
+                    &(idx + 1).to_string(),
+                    left + 10,
+                    ry + 4,
+                    26,
+                    32,
+                    12,
+                    self.p.faint,
+                    600,
+                );
+                let label = format!("{} — {}", st.artist, st.title);
+                self.text(
+                    &label,
+                    left + 40,
+                    ry + 4,
+                    card_w - 220,
+                    32,
+                    13,
+                    self.p.text,
+                    500,
+                );
+                let bar_x = left + card_w - 170;
+                let bar_w = 92;
+                let fill_w = ((st.plays as f64 / max_plays) * bar_w as f64)
+                    .round()
+                    .clamp(4.0, bar_w as f64) as i32;
+                self.fill(bar_x, ry + 17, bar_w, 6, 3, self.p.surface_hi);
+                self.fill(bar_x, ry + 17, fill_w, 6, 3, self.p.accent);
+                self.text_right(
+                    &format!("{}×", st.plays),
+                    left + card_w - 72,
+                    ry + 4,
+                    56,
+                    32,
+                    12,
+                    self.p.muted,
+                    600,
+                );
+            }
+            y += h + 22;
+        }
+
+        if !top_artists.is_empty() {
+            y = self.section_heading("ТОП ИСПОЛНИТЕЛЕЙ", left, y);
+            let h = top_artists.len() as i32 * 38 + 8;
+            self.box_framed(left, y, card_w, h, 10, self.p.surface, self.p.border);
+            let max_plays = top_artists[0].1.max(1) as f64;
+            for (idx, (artist, plays, secs)) in top_artists.iter().enumerate() {
+                let ry = y + 4 + idx as i32 * 38;
+                if idx > 0 {
+                    self.hline(left + 16, ry, card_w - 32, self.p.border_soft);
+                }
+                self.text_center(
+                    &(idx + 1).to_string(),
+                    left + 10,
+                    ry + 3,
+                    26,
+                    32,
+                    12,
+                    self.p.faint,
+                    600,
+                );
+                self.text(
+                    artist,
+                    left + 40,
+                    ry + 3,
+                    card_w - 270,
+                    32,
+                    13,
+                    self.p.text,
+                    500,
+                );
+                let bar_x = left + card_w - 220;
+                let bar_w = 88;
+                let fill_w = ((*plays as f64 / max_plays) * bar_w as f64)
+                    .round()
+                    .clamp(4.0, bar_w as f64) as i32;
+                self.fill(bar_x, ry + 16, bar_w, 6, 3, self.p.surface_hi);
+                self.fill(bar_x, ry + 16, fill_w, 6, 3, self.p.accent);
+                let meta = format!("{plays}× · {}", stats::format_duration_human(*secs));
+                self.text_right(
+                    &meta,
+                    left + card_w - 126,
+                    ry + 3,
+                    110,
+                    32,
+                    11,
+                    self.p.muted,
+                    400,
+                );
+            }
+            y += h + 22;
+        }
+
+        if !a.stats.recent.is_empty() {
+            y = self.section_heading("НЕДАВНО ПРОСЛУШАННЫЕ", left, y);
+            let count = a.stats.recent.len().min(15);
+            let h = count as i32 * 36 + 8;
+            self.box_framed(left, y, card_w, h, 10, self.p.surface, self.p.border);
+            for (idx, r) in a.stats.recent.iter().take(count).enumerate() {
+                let ry = y + 4 + idx as i32 * 36;
+                if idx > 0 {
+                    self.hline(left + 16, ry, card_w - 32, self.p.border_soft);
+                }
+                self.text(
+                    &r.title,
+                    left + 18,
+                    ry + 2,
+                    card_w / 2 - 20,
+                    32,
+                    13,
+                    self.p.text,
+                    500,
+                );
+                self.text_right(
+                    &r.artist,
+                    left + card_w / 2,
+                    ry + 2,
+                    card_w / 2 - 18,
+                    32,
+                    12,
+                    self.p.muted,
+                    400,
+                );
+            }
+        }
+
+        let max_scroll = a.stats_max_scroll();
+        if max_scroll > 0 {
+            let track_y = 100;
+            let track_h = (a.h - DECK_H - track_y - 8).max(40);
+            let content_h = (track_h + max_scroll).max(1);
+            let thumb_h = (track_h * track_h / content_h).max(28);
+            let thumb_y = track_y + (track_h - thumb_h) * a.stats_scroll / max_scroll;
+            let hot =
+                self.hover == Some(Action::ScrollStats) || a.dragging == Some(Action::ScrollStats);
+            let bar_w = if hot { 6 } else { 4 };
+            self.fill(
+                a.w - 4 - bar_w,
+                thumb_y,
+                bar_w,
+                thumb_h,
+                bar_w / 2,
+                if hot { self.p.muted } else { self.p.faint },
+            );
+            self.hit(Action::ScrollStats, a.w - 18, track_y, 18, track_h);
+        }
+    }
+
+    fn lyrics_overlay(&mut self, a: &App) {
+        let x = SIDEBAR_W;
+        let w = a.w - SIDEBAR_W;
+        let h = a.h - DECK_H;
+        self.fill(x, 0, w, h, 0, self.p.bg);
+
+        let left = x + 32;
+        let right = a.w - 28;
+        let heading = a
+            .lyrics_data
+            .as_ref()
+            .map(|l| l.title.as_str())
+            .or_else(|| a.track().map(|t| t.title.as_str()))
+            .unwrap_or("Текст песни");
+        let artist = a
+            .lyrics_data
+            .as_ref()
+            .map(|l| l.artist.as_str())
+            .or_else(|| a.track().map(|t| t.artist.as_str()))
+            .unwrap_or("");
+        self.text(
+            heading,
+            left,
+            20,
+            right - left - 180,
+            34,
+            22,
+            self.p.text,
+            700,
+        );
+        let sub = if let Some(l) = &a.lyrics_data {
+            format!("{artist}  ·  {}", l.source)
+        } else {
+            artist.to_string()
+        };
+        self.text(
+            &sub,
+            left,
+            54,
+            right - left - 180,
+            20,
+            12,
+            self.p.muted,
+            400,
+        );
+        if a.account.is_some()
+            && a.track()
+                .is_some_and(|t| crate::vk::parse_vk_ids(&t.path).is_some())
+        {
+            self.btn(
+                Action::SimilarCurrent,
+                "Похожие",
+                right - 134,
+                26,
+                90,
+                30,
+                false,
+            );
+        }
+        self.icon_btn(
+            Action::ToggleLyrics,
+            "\u{e711}",
+            right - 34,
+            24,
+            34,
+            13,
+            self.p.muted,
+        );
+        self.hline(left, 86, right - left, self.p.border_soft);
+
+        if a.lyrics_loading {
+            self.text_center(
+                "Ищу текст песни…",
+                x,
+                h / 2 - 20,
+                w,
+                32,
+                15,
+                self.p.muted,
+                400,
+            );
+            return;
+        }
+        if !a.lyrics_error.is_empty() {
+            self.text_center(
+                &a.lyrics_error,
+                x + 32,
+                h / 2 - 20,
+                w - 64,
+                32,
+                15,
+                self.p.muted,
+                400,
+            );
+            return;
+        }
+        let Some(l) = &a.lyrics_data else {
+            return;
+        };
+
+        let same_track = a.track().is_some_and(|t| t.path == l.track_path);
+        let active_idx = if l.synced && same_track {
+            lyrics::active_line(&l.lines, a.pos)
+        } else {
+            None
+        };
+
+        let view_y = 92;
+        let view_h = (h - view_y - 10).max(40);
+        let scroll = if let (Some(idx), true) = (active_idx, a.lyrics_scroll == 0) {
+            (idx as i32 * 32 - view_h / 2 + 32).clamp(0, a.lyrics_max_scroll())
+        } else {
+            a.lyrics_scroll
+        };
+
+        self.set_clip(x, view_y, w, view_h);
+        let mut ly = view_y + 18 - scroll;
+        for (idx, line) in l.lines.iter().enumerate() {
+            if ly + 36 >= view_y && ly <= view_y + view_h {
+                let is_active = active_idx == Some(idx);
+                let text = if line.text.is_empty() {
+                    "·"
+                } else {
+                    line.text.as_str()
+                };
+                self.text(
+                    text,
+                    left,
+                    ly,
+                    right - left - 18,
+                    30,
+                    if is_active { 18 } else { 15 },
+                    if is_active {
+                        self.p.text
+                    } else if active_idx.is_some() {
+                        self.p.muted
+                    } else {
+                        self.p.text
+                    },
+                    if is_active { 700 } else { 400 },
+                );
+            }
+            ly += 32;
+        }
+        self.reset_clip(a.w, a.h);
+
+        let max_scroll = a.lyrics_max_scroll();
+        if max_scroll > 0 {
+            let track_h = view_h.max(40);
+            let content_h = (track_h + max_scroll).max(1);
+            let thumb_h = (track_h * track_h / content_h).max(28);
+            let thumb_y = view_y + (track_h - thumb_h) * scroll / max_scroll;
+            let hot = self.hover == Some(Action::ScrollLyrics)
+                || a.dragging == Some(Action::ScrollLyrics);
+            let bar_w = if hot { 6 } else { 4 };
+            self.fill(
+                a.w - 4 - bar_w,
+                thumb_y,
+                bar_w,
+                thumb_h,
+                bar_w / 2,
+                if hot { self.p.muted } else { self.p.faint },
+            );
+            self.hit(Action::ScrollLyrics, a.w - 18, view_y, 18, track_h);
+        }
+    }
+
+    fn modal_overlay(&mut self, a: &App) {
+        if a.modal == Modal::None {
+            return;
+        }
+        let dim_a = if self.p.is_light { 0.30 } else { 0.48 };
+        self.dim_rect(0, 0, a.w, a.h, 0x000000, dim_a);
+        let (mx, my) = crate::auth::modal_origin(a.w, a.h);
+        self.box_framed(mx, my, MODAL_W, MODAL_H, 12, self.p.surface, self.p.border);
+
+        match &a.modal {
+            Modal::None => {}
+            Modal::CreatePlaylist => {
+                self.text(
+                    "Новый плейлист",
+                    mx + 24,
+                    my + 20,
+                    MODAL_W - 48,
+                    28,
+                    18,
+                    self.p.text,
+                    700,
+                );
+                self.text(
+                    "Название плейлиста в VK:",
+                    mx + 24,
+                    my + 50,
+                    MODAL_W - 48,
+                    20,
+                    12,
+                    self.p.muted,
+                    400,
+                );
+                self.box_framed(
+                    mx + 24,
+                    my + 74,
+                    MODAL_W - 48,
+                    38,
+                    8,
+                    self.p.surface_hi,
+                    self.p.border,
+                );
+                self.btn(
+                    Action::ModalCancel,
+                    "Отмена",
+                    mx + MODAL_W - 226,
+                    my + 132,
+                    96,
+                    34,
+                    false,
+                );
+                self.btn(
+                    Action::ModalConfirm,
+                    "Создать",
+                    mx + MODAL_W - 122,
+                    my + 132,
+                    98,
+                    34,
+                    true,
+                );
+            }
+            Modal::RenamePlaylist { .. } => {
+                self.text(
+                    "Переименовать плейлист",
+                    mx + 24,
+                    my + 20,
+                    MODAL_W - 48,
+                    28,
+                    18,
+                    self.p.text,
+                    700,
+                );
+                self.text(
+                    "Новое название:",
+                    mx + 24,
+                    my + 50,
+                    MODAL_W - 48,
+                    20,
+                    12,
+                    self.p.muted,
+                    400,
+                );
+                self.box_framed(
+                    mx + 24,
+                    my + 74,
+                    MODAL_W - 48,
+                    38,
+                    8,
+                    self.p.surface_hi,
+                    self.p.border,
+                );
+                self.btn(
+                    Action::ModalCancel,
+                    "Отмена",
+                    mx + MODAL_W - 236,
+                    my + 132,
+                    96,
+                    34,
+                    false,
+                );
+                self.btn(
+                    Action::ModalConfirm,
+                    "Сохранить",
+                    mx + MODAL_W - 132,
+                    my + 132,
+                    108,
+                    34,
+                    true,
+                );
+            }
+            Modal::ConfirmDeletePlaylist { name, .. } => {
+                self.text(
+                    "Удалить плейлист?",
+                    mx + 24,
+                    my + 22,
+                    MODAL_W - 48,
+                    28,
+                    18,
+                    self.p.text,
+                    700,
+                );
+                let msg =
+                    format!("Плейлист «{name}» будет удалён из VK. Это действие нельзя отменить.");
+                self.text_wrap(
+                    &msg,
+                    mx + 24,
+                    my + 60,
+                    MODAL_W - 48,
+                    54,
+                    13,
+                    self.p.muted,
+                    400,
+                );
+                self.btn(
+                    Action::ModalCancel,
+                    "Отмена",
+                    mx + MODAL_W - 226,
+                    my + 132,
+                    96,
+                    34,
+                    false,
+                );
+                self.btn(
+                    Action::ModalConfirm,
+                    "Удалить",
+                    mx + MODAL_W - 122,
+                    my + 132,
+                    98,
+                    34,
+                    true,
+                );
+            }
+        }
+    }
+
     fn deck(&mut self, a: &App) {
         let y = a.h - DECK_H;
         self.fill(0, y, a.w, DECK_H, 0, self.p.sidebar);
@@ -1948,13 +2785,12 @@ impl Canvas {
         {
             self.photo(data, art_x, art_y, art_sz);
         } else {
-            self.box_framed(art_x, art_y, art_sz, art_sz, 7, 0x050505, self.p.border);
-            self.icon("\u{e8d6}", art_x, art_y, art_sz, 22, 0xF5F5F5);
+            self.draw_app_icon(art_x, art_y, art_sz);
         }
 
         let t = a.track();
         let (bar_x, bar_w) = a.seek_bar_rect();
-        let info_w = (bar_x - 165).max(80);
+        let info_w = (bar_x - 142).max(80);
         self.title_with_subtitle(
             t.map(|t| t.title.as_str()).unwrap_or("Ничего не играет"),
             t.map(|t| t.subtitle.as_str()).unwrap_or(""),
@@ -2080,6 +2916,66 @@ impl Canvas {
         );
 
         let (vx, vw) = a.vol_bar_rect();
+        if a.account.is_some() {
+            self.icon_btn(
+                Action::ToggleVkBroadcast,
+                "\u{e93e}",
+                vx - 150,
+                y + 28,
+                30,
+                14,
+                if a.settings.vk_broadcast {
+                    self.p.text
+                } else {
+                    self.p.faint
+                },
+            );
+        }
+        self.icon_btn(
+            Action::ToggleLyrics,
+            "\u{e8d2}",
+            vx - 118,
+            y + 28,
+            30,
+            14,
+            if a.lyrics_open {
+                self.p.text
+            } else {
+                self.p.muted
+            },
+        );
+        let speed_lbl = settings::format_rate(a.settings.playback_rate);
+        let speed_active = (a.settings.playback_rate - 1.0).abs() > 0.01;
+        let speed_hot = self.hover == Some(Action::CycleSpeed);
+        self.box_framed(
+            vx - 84,
+            y + 30,
+            44,
+            26,
+            6,
+            if speed_active || speed_hot {
+                self.p.surface_hi
+            } else {
+                self.p.surface
+            },
+            self.p.border,
+        );
+        self.text_center(
+            &speed_lbl,
+            vx - 84,
+            y + 30,
+            44,
+            26,
+            11,
+            if speed_active || speed_hot {
+                self.p.text
+            } else {
+                self.p.muted
+            },
+            600,
+        );
+        self.hit(Action::CycleSpeed, vx - 84, y + 30, 44, 26);
+
         self.icon_btn(
             Action::Mute,
             if a.volume == 0 {
@@ -2089,9 +2985,9 @@ impl Canvas {
             } else {
                 "\u{e767}"
             },
-            vx - 38,
+            vx - 34,
             y + 28,
-            32,
+            30,
             15,
             self.p.muted,
         );
@@ -2107,7 +3003,7 @@ impl Canvas {
         self.hit(Action::Volume, vx, vy - 9, vw, 22);
         self.text_right(
             &format!("{}%", a.volume),
-            vx + vw + 6,
+            vx + vw + 4,
             y + 34,
             38,
             20,
@@ -2119,12 +3015,21 @@ impl Canvas {
 
     fn content(&mut self, a: &App) {
         self.fill(0, 0, a.w, a.h, 0, self.p.bg);
-        if a.page.is_vk() && a.account.is_none() {
+        if a.lyrics_open {
+            self.sidebar(a);
+            self.lyrics_overlay(a);
+        } else if a.page.is_vk() && a.account.is_none() {
             self.sidebar(a);
             self.auth_view(a);
         } else if a.page == Page::Settings {
             self.set_clip(SIDEBAR_W, 96, a.w - SIDEBAR_W, (a.h - DECK_H - 96).max(0));
             self.settings_page(a);
+            self.reset_clip(a.w, a.h);
+            self.header(a);
+            self.sidebar(a);
+        } else if a.page == Page::Stats {
+            self.set_clip(SIDEBAR_W, 96, a.w - SIDEBAR_W, (a.h - DECK_H - 96).max(0));
+            self.stats_page(a);
             self.reset_clip(a.w, a.h);
             self.header(a);
             self.sidebar(a);
@@ -2134,6 +3039,10 @@ impl Canvas {
             self.tracks_list(a);
         }
         self.deck(a);
+        if a.modal != Modal::None {
+            self.hits.clear();
+            self.modal_overlay(a);
+        }
     }
 }
 

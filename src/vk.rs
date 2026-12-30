@@ -31,6 +31,10 @@ pub enum Section {
         key: String,
         name: String,
     },
+    Similar {
+        target: String,
+        title: String,
+    },
     Search(String),
 }
 
@@ -43,6 +47,7 @@ impl Section {
             Self::Friends => "Друзья",
             Self::FriendAudio { name, .. } => name,
             Self::Album { name, .. } => name,
+            Self::Similar { title, .. } => title,
             Self::Search(_) => "Поиск",
         }
     }
@@ -1105,6 +1110,12 @@ fn parse(v: &Value, albums: bool, offset: usize) -> Result<Items, String> {
             subtitle,
             artist,
             seconds: item["duration"].as_u64().unwrap_or_default(),
+            gain_db: None,
+            lyrics_id: if albums {
+                0
+            } else {
+                item["lyrics_id"].as_i64().unwrap_or(0)
+            },
             stream,
             art: art.into(),
             album,
@@ -1150,6 +1161,8 @@ fn parse_friends(v: &Value, offset: usize) -> Result<Items, String> {
                 "Друг VK".into()
             },
             seconds: 0,
+            gain_db: None,
+            lyrics_id: 0,
             stream: String::new(),
             art: art.into(),
             album: Some(Section::FriendAudio { id, name }),
@@ -1204,6 +1217,10 @@ pub fn fetch(
             }
             "audio.get"
         }
+        Section::Similar { target, .. } => {
+            args.push(("target_audio", target.clone()));
+            "audio.getRecommendations"
+        }
         Section::Search(q) => {
             args.push(("q", q.clone()));
             "audio.search"
@@ -1217,6 +1234,12 @@ pub fn fetch(
     )
 }
 
+pub fn parse_vk_ids(path: &str) -> Option<(i64, i64)> {
+    let ids = path.strip_prefix("vk:")?;
+    let (o, id) = ids.split_once('_')?;
+    Some((o.parse::<i64>().ok()?, id.parse::<i64>().ok()?))
+}
+
 pub fn add_audio(account: &Account, owner_id: i64, audio_id: i64) -> Result<(), String> {
     call(
         &account.token,
@@ -1224,6 +1247,111 @@ pub fn add_audio(account: &Account, owner_id: i64, audio_id: i64) -> Result<(), 
         &[
             ("owner_id", owner_id.to_string()),
             ("audio_id", audio_id.to_string()),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn delete_audio(account: &Account, owner_id: i64, audio_id: i64) -> Result<(), String> {
+    call(
+        &account.token,
+        "audio.delete",
+        &[
+            ("owner_id", owner_id.to_string()),
+            ("audio_id", audio_id.to_string()),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn set_broadcast(account: &Account, audio: Option<&str>) -> Result<(), String> {
+    let mut args = vec![];
+    if let Some(a) = audio {
+        args.push(("audio", a.to_string()));
+    }
+    call(&account.token, "audio.setBroadcast", &args)?;
+    Ok(())
+}
+
+pub fn get_lyrics(account: &Account, lyrics_id: i64) -> Result<String, String> {
+    let v = call(
+        &account.token,
+        "audio.getLyrics",
+        &[("lyrics_id", lyrics_id.to_string())],
+    )?;
+    let text = v["text"].as_str().unwrap_or_default().trim().to_string();
+    if text.is_empty() {
+        Err("Текст пуст".into())
+    } else {
+        Ok(text)
+    }
+}
+
+pub fn create_playlist(account: &Account, title: &str) -> Result<i64, String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err("Введите название плейлиста".into());
+    }
+    let v = call(
+        &account.token,
+        "audio.createPlaylist",
+        &[
+            ("owner_id", account.id.to_string()),
+            ("title", trimmed.to_string()),
+        ],
+    )?;
+    v["id"]
+        .as_i64()
+        .ok_or_else(|| "VK не вернул ID плейлиста".into())
+}
+
+pub fn edit_playlist(
+    account: &Account,
+    owner_id: i64,
+    playlist_id: i64,
+    title: &str,
+) -> Result<(), String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err("Введите название плейлиста".into());
+    }
+    call(
+        &account.token,
+        "audio.editPlaylist",
+        &[
+            ("owner_id", owner_id.to_string()),
+            ("playlist_id", playlist_id.to_string()),
+            ("title", trimmed.to_string()),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn delete_playlist(account: &Account, owner_id: i64, playlist_id: i64) -> Result<(), String> {
+    call(
+        &account.token,
+        "audio.deletePlaylist",
+        &[
+            ("owner_id", owner_id.to_string()),
+            ("playlist_id", playlist_id.to_string()),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn add_to_playlist(
+    account: &Account,
+    owner_id: i64,
+    playlist_id: i64,
+    audio_id_str: &str,
+) -> Result<(), String> {
+    call(
+        &account.token,
+        "audio.addToPlaylist",
+        &[
+            ("owner_id", owner_id.to_string()),
+            ("playlist_id", playlist_id.to_string()),
+            ("audio_ids", audio_id_str.to_string()),
         ],
     )?;
     Ok(())

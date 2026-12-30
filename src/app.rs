@@ -1,8 +1,12 @@
 use crate::{
+    discord::{Activity, DiscordRpc},
     library::{Library, Track},
+    lyrics::Lyrics,
     player::{Audio, Command, Event},
     queue::{PlayQueue, RepeatMode},
     settings::{self, Settings, Theme},
+    stats::Stats,
+    taskbar::Taskbar,
     vk, *,
 };
 use std::{
@@ -23,6 +27,7 @@ pub enum Page {
     VkSearch,
     Local,
     Liked,
+    Stats,
     Settings,
 }
 
@@ -79,6 +84,22 @@ pub enum AuthStage {
     },
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum Modal {
+    None,
+    CreatePlaylist,
+    RenamePlaylist {
+        owner: i64,
+        id: i64,
+        current_name: String,
+    },
+    ConfirmDeletePlaylist {
+        owner: i64,
+        id: i64,
+        name: String,
+    },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Page(Page),
@@ -92,8 +113,29 @@ pub enum Action {
     Mute,
     Like(usize),
     Play(usize),
+    PlayNext(usize),
     Remove(usize),
     AddVkTrack(usize),
+    DeleteVkTrack(usize),
+    SimilarTracks(usize),
+    SimilarCurrent,
+    ToggleLyrics,
+    OpenTrackLyrics(usize),
+    ScrollLyrics,
+    CycleSpeed,
+    ToggleNormalize,
+    ToggleVkBroadcast,
+    ToggleDiscordRpc,
+    OpenCreatePlaylist,
+    OpenRenamePlaylist(i64, i64),
+    OpenDeletePlaylist(i64, i64),
+    ModalConfirm,
+    ModalCancel,
+    AddTrackToPlaylist(usize, i64, i64),
+    ResetStats,
+    ScrollStats,
+    OpenGithubRepo,
+    OpenGithubIssues,
     Seek,
     Volume,
     ScrollTrack,
@@ -152,6 +194,14 @@ enum Reply {
     List(u64, vk::Section, usize, Result<vk::Items, String>),
     QueueList(u64, vk::Section, usize, Result<vk::Items, String>),
     Added(String, Result<(), String>),
+    Deleted(String, Result<(), String>),
+    Broadcast(Result<(), String>),
+    LyricsLoaded(u64, Result<Lyrics, String>),
+    MyPlaylists(Result<Vec<(i64, i64, String)>, String>),
+    PlaylistCreated(String, Result<i64, String>),
+    PlaylistEdited(i64, i64, String, Result<(), String>),
+    PlaylistDeleted(i64, i64, Result<(), String>),
+    AddedToPlaylist(String, Result<(), String>),
     Picture(String, Option<Vec<u8>>),
     TrackSaved(String, Track, Result<PathBuf, String>),
     UpdateCheck(bool, Result<Option<updater::ReleaseInfo>, String>),
@@ -195,12 +245,29 @@ pub struct App {
     pub search: bool,
     pub offset: usize,
     pub settings_scroll: i32,
+    pub stats_scroll: i32,
+    pub lyrics_scroll: i32,
     pub dragging: Option<Action>,
     load_gen: u64,
     cache: HashMap<String, (Vec<Track>, bool, Option<usize>)>,
     last_media_key: Option<std::time::Instant>,
     pub now: Option<usize>,
     pub audio: Audio,
+    pub taskbar: Taskbar,
+    pub discord: DiscordRpc,
+    pub stats: Stats,
+    pub modal: Modal,
+    pub my_playlists: Vec<(i64, i64, String)>,
+    pub lyrics_open: bool,
+    pub lyrics_loading: bool,
+    pub lyrics_data: Option<Lyrics>,
+    pub lyrics_error: String,
+    lyrics_gen: u64,
+    last_broadcast_audio: Option<String>,
+    last_pos_for_stats: f64,
+    accum_listen_secs: f64,
+    counted_play_gen: usize,
+    stats_dirty_secs: u64,
     pub playing: bool,
     pub pos: f64,
     pub duration: f64,
@@ -238,6 +305,8 @@ impl App {
         let readonly = data.is_err();
         let library = data.unwrap_or_default();
         let settings = Settings::load();
+        let discord = DiscordRpc::start(settings.discord_rpc, settings.discord_client_id.clone());
+        let stats = Stats::load();
         let s = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f64 / 96.0;
         let volume = library.volume.unwrap_or(72).min(100);
         Self {
@@ -277,12 +346,29 @@ impl App {
             search: false,
             offset: 0,
             settings_scroll: 0,
+            stats_scroll: 0,
+            lyrics_scroll: 0,
             dragging: None,
             load_gen: 0,
             cache: Default::default(),
             last_media_key: None,
             now: None,
             audio: Audio::start(hwnd as usize),
+            taskbar: Taskbar::new(),
+            discord,
+            stats,
+            modal: Modal::None,
+            my_playlists: vec![],
+            lyrics_open: false,
+            lyrics_loading: false,
+            lyrics_data: None,
+            lyrics_error: String::new(),
+            lyrics_gen: 0,
+            last_broadcast_audio: None,
+            last_pos_for_stats: 0.0,
+            accum_listen_secs: 0.0,
+            counted_play_gen: 0,
+            stats_dirty_secs: 0,
             playing: false,
             pos: 0.0,
             duration: 0.0,
@@ -323,6 +409,7 @@ impl App {
         if !self.readonly && self.library.save().is_err() {
             self.status = "Не удалось сохранить медиатеку".into();
         }
+        let _ = self.stats.save();
     }
 
     pub fn px(&self, n: i32) -> i32 {
@@ -363,7 +450,57 @@ impl App {
     }
 
     pub fn settings_max_scroll(&self) -> i32 {
-        (904 - (self.h - auth::DECK_H)).max(0)
+        (1176 - (self.h - auth::DECK_H)).max(0)
+    }
+
+    pub fn stats_max_scroll(&self) -> i32 {
+        let top_tracks = self.stats.top_tracks(10).len() as i32;
+        let top_artists = self.stats.top_artists(8).len() as i32;
+        let recent = self.stats.recent.len().min(15) as i32;
+        let content_h = 112
+            + 104
+            + if top_tracks > 0 {
+                44 + top_tracks * 40
+            } else {
+                0
+            }
+            + if top_artists > 0 {
+                44 + top_artists * 38
+            } else {
+                0
+            }
+            + if recent > 0 { 44 + recent * 36 } else { 0 }
+            + 40;
+        (content_h - (self.h - auth::DECK_H)).max(0)
+    }
+
+    pub fn lyrics_max_scroll(&self) -> i32 {
+        let lines = self
+            .lyrics_data
+            .as_ref()
+            .map(|l| l.lines.len() as i32)
+            .unwrap_or(0);
+        let content_h = lines * 32 + 80;
+        let view_h = (self.h - auth::DECK_H - 92).max(100);
+        (content_h - view_h).max(0)
+    }
+
+    pub fn row_at(&self, x: i32, y: i32) -> Option<usize> {
+        if self.lyrics_open
+            || self.modal != Modal::None
+            || matches!(self.page, Page::Settings | Page::Stats)
+            || (self.page.is_vk() && self.account.is_none())
+        {
+            return None;
+        }
+        let left = auth::SIDEBAR_W + 20;
+        let right = self.w - 18;
+        if x < left || x >= right || y < self.top() + 4 || y >= self.h - auth::DECK_H {
+            return None;
+        }
+        let row = ((y - self.top() - 4) / self.row_h()) as usize;
+        let idx = self.offset + row;
+        self.shown.get(idx).copied()
     }
 
     pub fn list_total(&self) -> usize {
@@ -786,7 +923,7 @@ impl App {
             vk::Section::Friends => Some("friends".into()),
             vk::Section::Album { owner, id, .. } => Some(format!("album:{owner}_{id}")),
             vk::Section::FriendAudio { id, .. } => Some(format!("friend:{id}")),
-            vk::Section::Search(_) => None,
+            vk::Section::Similar { .. } | vk::Section::Search(_) => None,
         }
     }
 
@@ -988,13 +1125,41 @@ impl App {
         self.account = Some(Arc::new(a));
         self.auth_stage = AuthStage::Normal;
         self.cache.clear();
+        self.my_playlists.clear();
         self.status.clear();
         self.pictures();
+        self.fetch_my_playlists_bg();
         if failed {
             self.status = "Не удалось обновить сохранённый вход".into();
         } else if self.page.is_vk() {
             self.fetch();
         }
+    }
+
+    pub fn fetch_my_playlists_bg(&self) {
+        let Some(acc) = self.account.clone() else {
+            return;
+        };
+        let uid = acc.id;
+        let device_id = self.settings.device_id.clone();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let res = vk::fetch(&acc, &vk::Section::Playlists, 0, &device_id).map(|items| {
+                items
+                    .tracks
+                    .into_iter()
+                    .filter_map(|t| match t.album {
+                        Some(vk::Section::Album {
+                            owner, id, name, ..
+                        }) if owner == uid => Some((owner, id, name)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let _ = tx.send(Reply::MyPlaylists(res));
+            post(h as _, BATCH, 0, 0);
+        });
     }
 
     fn try_refresh_auth(
@@ -1065,6 +1230,7 @@ impl App {
                 Reply::Added(path, res) => match res {
                     Ok(()) => {
                         self.added_vk.insert(path);
+                        self.cache.remove("mine");
                         self.status = "Трек добавлен в «Мою музыку»".into();
                     }
                     Err(e) => {
@@ -1074,6 +1240,115 @@ impl App {
                             self.status = e;
                         }
                     }
+                },
+                Reply::Deleted(path, res) => match res {
+                    Ok(()) => {
+                        self.added_vk.remove(&path);
+                        self.cache.remove("mine");
+                        if self.section == vk::Section::Mine {
+                            let prev_len = self.api.len();
+                            self.api.retain(|t| t.path != path);
+                            if self.api.len() < prev_len {
+                                if let Some(total) = &mut self.total {
+                                    *total = total.saturating_sub(1);
+                                }
+                                let prev_off = self.offset;
+                                self.filter();
+                                self.offset = prev_off.min(self.max_offset());
+                            }
+                        }
+                        self.status = "Трек удалён из «Моей музыки»".into();
+                    }
+                    Err(e) => {
+                        if vk::is_expired_token_err(&e) && self.try_refresh_auth(None, false) {
+                            self.status = "Обновляю сессию VK…".into();
+                        } else {
+                            self.status = e;
+                        }
+                    }
+                },
+                Reply::Broadcast(res) => {
+                    if let Err(e) = res {
+                        if vk::is_expired_token_err(&e) {
+                            let _ = self.try_refresh_auth(None, false);
+                        }
+                    }
+                }
+                Reply::LyricsLoaded(gen, _) if gen != self.lyrics_gen => {}
+                Reply::LyricsLoaded(_, res) => {
+                    self.lyrics_loading = false;
+                    match res {
+                        Ok(l) => {
+                            self.lyrics_data = Some(l);
+                            self.lyrics_error.clear();
+                            self.lyrics_scroll = 0;
+                        }
+                        Err(e) => {
+                            self.lyrics_data = None;
+                            self.lyrics_error = e;
+                        }
+                    }
+                }
+                Reply::MyPlaylists(Ok(list)) => {
+                    self.my_playlists = list;
+                }
+                Reply::MyPlaylists(Err(_)) => {}
+                Reply::PlaylistCreated(title, res) => match res {
+                    Ok(_) => {
+                        self.cache.remove("playlists");
+                        self.fetch_my_playlists_bg();
+                        self.status = format!("Плейлист «{title}» создан");
+                        if self.section == vk::Section::Playlists {
+                            self.load(vk::Section::Playlists, false);
+                        }
+                    }
+                    Err(e) => self.status = e,
+                },
+                Reply::PlaylistEdited(owner, id, title, res) => match res {
+                    Ok(()) => {
+                        self.cache.remove("playlists");
+                        self.cache.remove(&format!("album:{owner}_{id}"));
+                        if let vk::Section::Album {
+                            owner: cur_o,
+                            id: cur_id,
+                            name,
+                            ..
+                        } = &mut self.section
+                        {
+                            if *cur_o == owner && *cur_id == id {
+                                *name = title.clone();
+                            }
+                        }
+                        self.fetch_my_playlists_bg();
+                        self.status = format!("Плейлист переименован в «{title}»");
+                        if self.section == vk::Section::Playlists {
+                            self.load(vk::Section::Playlists, false);
+                        }
+                    }
+                    Err(e) => self.status = e,
+                },
+                Reply::PlaylistDeleted(owner, id, res) => match res {
+                    Ok(()) => {
+                        self.cache.remove("playlists");
+                        self.cache.remove(&format!("album:{owner}_{id}"));
+                        self.my_playlists
+                            .retain(|(o, pid, _)| !(*o == owner && *pid == id));
+                        self.status = "Плейлист удалён".into();
+                        if matches!(
+                            self.section,
+                            vk::Section::Playlists | vk::Section::Album { .. }
+                        ) {
+                            self.load(vk::Section::Playlists, false);
+                        }
+                    }
+                    Err(e) => self.status = e,
+                },
+                Reply::AddedToPlaylist(name, res) => match res {
+                    Ok(()) => {
+                        self.cache.remove("playlists");
+                        self.status = format!("Добавлено в плейлист «{name}»");
+                    }
+                    Err(e) => self.status = e,
                 },
                 Reply::QrStart(id, _) | Reply::QrCheck(id, _) | Reply::QrValidate(id, _)
                     if id != self.qr_id => {}
@@ -1308,6 +1583,8 @@ impl App {
                                 subtitle: orig.subtitle,
                                 artist: orig.artist,
                                 seconds: orig.seconds,
+                                gain_db: orig.gain_db,
+                                lyrics_id: orig.lyrics_id,
                                 stream: String::new(),
                                 art: String::new(),
                                 album: None,
@@ -1411,6 +1688,21 @@ impl App {
                         self.extend_active_queue(offset, &data.tracks, has_more, data.total);
                     }
                     self.api.extend(data.tracks);
+                    if section == vk::Section::Playlists {
+                        if let Some(acc) = &self.account {
+                            let uid = acc.id;
+                            self.my_playlists = self
+                                .api
+                                .iter()
+                                .filter_map(|t| match &t.album {
+                                    Some(vk::Section::Album {
+                                        owner, id, name, ..
+                                    }) if *owner == uid => Some((*owner, *id, name.clone())),
+                                    _ => None,
+                                })
+                                .collect();
+                        }
+                    }
                     if let Some(key) = Self::cache_key(&section) {
                         self.cache
                             .insert(key, (self.api.clone(), self.more, self.total));
@@ -1633,6 +1925,8 @@ impl App {
         self.pos = 0.0;
         self.duration = 0.0;
         self.playing = false;
+        self.last_pos_for_stats = 0.0;
+        self.accum_listen_secs = 0.0;
         self.playlist.clear();
         self.order = PlayQueue::new(0, 1);
         self.from_api = false;
@@ -1643,6 +1937,175 @@ impl App {
         self.active_gen = self.active_gen.wrapping_add(1);
         self.active_loading = false;
         self.pending_auto_next = false;
+        self.sync_external_status();
+    }
+
+    pub fn sync_external_status(&mut self) {
+        let track = self.track().cloned();
+        self.taskbar.sync(
+            self.hwnd,
+            track.is_some(),
+            self.playing,
+            self.pos,
+            self.duration,
+        );
+        if let Some(t) = &track {
+            self.discord.update(Some(Activity {
+                title: t.title.clone(),
+                artist: t.artist.clone(),
+                playing: self.playing,
+                pos_secs: self.pos,
+                duration_secs: if self.duration > 0.0 {
+                    self.duration
+                } else {
+                    t.seconds as f64
+                },
+            }));
+        } else {
+            self.discord.clear();
+        }
+        self.sync_vk_broadcast(false);
+    }
+
+    pub fn sync_vk_broadcast(&mut self, force_clear: bool) {
+        let desired = if !force_clear && self.settings.vk_broadcast && self.playing {
+            self.track()
+                .and_then(|t| vk::parse_vk_ids(&t.path).map(|(owner, id)| format!("{owner}_{id}")))
+        } else {
+            None
+        };
+        if desired == self.last_broadcast_audio {
+            return;
+        }
+        let Some(acc) = self.account.clone() else {
+            self.last_broadcast_audio = None;
+            return;
+        };
+        self.last_broadcast_audio = desired.clone();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let res = vk::set_broadcast(&acc, desired.as_deref());
+            let _ = tx.send(Reply::Broadcast(res));
+            post(h as _, BATCH, 0, 0);
+        });
+    }
+
+    pub fn open_lyrics_for(&mut self, track: Track) {
+        self.lyrics_open = true;
+        self.lyrics_loading = true;
+        self.lyrics_error.clear();
+        self.lyrics_scroll = 0;
+        self.lyrics_data = None;
+        self.lyrics_gen = self.lyrics_gen.wrapping_add(1);
+        let gen = self.lyrics_gen;
+        let acc = self.account.clone();
+        let tx = self.sender.clone();
+        let h = self.hwnd as usize;
+        std::thread::spawn(move || {
+            let res = lyrics::fetch(acc.as_deref(), &track);
+            let _ = tx.send(Reply::LyricsLoaded(gen, res));
+            post(h as _, BATCH, 0, 0);
+        });
+    }
+
+    pub fn play_next(&mut self, i: usize) {
+        let Some(t) = self.visible_tracks().get(i).cloned() else {
+            return;
+        };
+        if t.album.is_some() || (t.remote() && t.stream.is_empty()) {
+            return;
+        }
+        if self.now.is_none() || self.order.is_empty() {
+            self.choose(i);
+            return;
+        }
+        if self.page.is_vk() == self.from_api {
+            let target_idx = if self.from_api {
+                if self.active.get(i).is_some_and(|x| x.path == t.path) {
+                    i
+                } else {
+                    self.active.push(t.clone());
+                    self.active.len() - 1
+                }
+            } else {
+                i
+            };
+            let pos_in_pl = if let Some(p) = self.playlist.iter().position(|&x| x == target_idx) {
+                p
+            } else {
+                self.playlist.push(target_idx);
+                self.playlist.len() - 1
+            };
+            self.order.insert_next(pos_in_pl);
+            self.status = format!("Следующим: {}", t.title);
+        } else if self.from_api {
+            self.active.push(t.clone());
+            let target_idx = self.active.len() - 1;
+            self.playlist.push(target_idx);
+            self.order.insert_next(self.playlist.len() - 1);
+            self.status = format!("Следующим: {}", t.title);
+        } else {
+            // Queue is local, track is VK: switch active queue to contain current + next
+            if let Some(cur) = self.track().cloned() {
+                self.active = vec![cur, t.clone()];
+                self.from_api = true;
+                self.active_section = None;
+                self.active_more = false;
+                self.playlist = vec![0, 1];
+                self.order = PlayQueue::new(2, self.generation as u64);
+                self.now = Some(0);
+                self.status = format!("Следующим: {}", t.title);
+            }
+        }
+    }
+
+    pub fn copy_track_title(&mut self, i: usize) {
+        let Some(t) = self.visible_tracks().get(i) else {
+            return;
+        };
+        let text = t.label();
+        if crate::copy_to_clipboard(self.hwnd as usize, &text) {
+            self.status = "Название скопировано".into();
+        }
+    }
+
+    pub fn reveal_track_file(&mut self, i: usize) {
+        let Some(t) = self.visible_tracks().get(i) else {
+            return;
+        };
+        if !t.remote() {
+            settings::reveal_in_explorer(&t.path);
+        } else if let Some(local) = self.library.saved_cache.get(&t.path) {
+            settings::reveal_in_explorer(local);
+        }
+    }
+
+    pub fn open_playlist_rename(&mut self, owner: i64, id: i64, current_name: String) {
+        self.modal = Modal::RenamePlaylist {
+            owner,
+            id,
+            current_name: current_name.clone(),
+        };
+        auth::layout(self);
+        auth::set_text(self.edit_primary, &current_name);
+        auth::focus(self.edit_primary);
+    }
+
+    pub fn open_playlist_delete(&mut self, owner: i64, id: i64, name: String) {
+        self.modal = Modal::ConfirmDeletePlaylist { owner, id, name };
+        auth::layout(self);
+    }
+
+    fn record_play_once(&mut self) {
+        if self.counted_play_gen == self.generation {
+            return;
+        }
+        if let Some(t) = self.track().cloned() {
+            self.counted_play_gen = self.generation;
+            self.stats.record_play(&t);
+            let _ = self.stats.save();
+        }
     }
 
     fn start(&mut self, index: usize) {
@@ -1654,6 +2117,8 @@ impl App {
         };
         self.pos = 0.0;
         self.duration = t.seconds as f64;
+        self.last_pos_for_stats = 0.0;
+        self.accum_listen_secs = 0.0;
         self.cover = None;
         self.status.clear();
         let mut open_track = t.clone();
@@ -1697,7 +2162,13 @@ impl App {
             self.generation,
             Box::new(open_track),
             self.volume,
+            self.settings.playback_rate,
+            self.settings.normalize_volume,
         ));
+        if self.lyrics_open {
+            self.open_lyrics_for(t);
+        }
+        self.sync_external_status();
         self.maybe_prefetch_queue();
     }
 
@@ -1786,14 +2257,38 @@ impl App {
                 Event::Next => self.smart_next(true),
                 Event::Previous => self.smart_prev(true),
                 Event::Position(p, d, b) => {
+                    if b && p > self.last_pos_for_stats {
+                        let delta = p - self.last_pos_for_stats;
+                        if delta < 5.0 {
+                            self.accum_listen_secs += delta;
+                            let whole = self.accum_listen_secs.floor() as u64;
+                            if whole >= 1 {
+                                self.accum_listen_secs -= whole as f64;
+                                if let Some(t) = self.track().cloned() {
+                                    self.stats.add_listen_secs(&t, whole);
+                                    self.stats_dirty_secs += whole;
+                                    if self.stats_dirty_secs >= 30 {
+                                        self.stats_dirty_secs = 0;
+                                        let _ = self.stats.save();
+                                    }
+                                }
+                            }
+                            if p >= 20.0 {
+                                self.record_play_once();
+                            }
+                        }
+                    }
+                    self.last_pos_for_stats = p;
                     self.pos = p;
                     if d > 0.0 {
                         self.duration = d;
                     }
                     self.playing = b;
+                    self.sync_external_status();
                 }
                 Event::Cover(bytes) => self.cover = Some(bytes),
                 Event::End => {
+                    self.record_play_once();
                     if let Some(t) = self.track() {
                         self.played.insert(t.path.clone());
                     }
@@ -1817,9 +2312,12 @@ impl App {
             self.cancel_qr();
             self.auth_stage = AuthStage::Normal;
         }
+        self.lyrics_open = false;
+        self.modal = Modal::None;
         self.page = page;
         self.offset = 0;
         self.settings_scroll = 0;
+        self.stats_scroll = 0;
         if page != Page::VkSearch {
             self.query.clear();
         }
@@ -1907,15 +2405,18 @@ impl App {
     }
 
     pub fn seek_bar_rect(&self) -> (i32, i32) {
-        let area_w = (self.w - auth::SIDEBAR_W).max(400);
-        let center_x = auth::SIDEBAR_W + area_w / 2;
-        let bar_w = (area_w - 420).clamp(180, 420);
-        (center_x - bar_w / 2, bar_w)
+        let left_info_right = (self.w / 4).clamp(220, 310);
+        let right_controls_left = self.w - 286;
+        let span_start = left_info_right + 52;
+        let span_end = right_controls_left - 56;
+        let avail = (span_end - span_start).max(140);
+        let bar_w = avail.min(400);
+        (span_start + (avail - bar_w) / 2, bar_w)
     }
 
     pub fn vol_bar_rect(&self) -> (i32, i32) {
-        let bar_w = 88;
-        (self.w - 150, bar_w)
+        let bar_w = 76;
+        (self.w - 134, bar_w)
     }
 
     pub fn act_drag(&mut self, a: Action, x: i32, y: i32) {
@@ -1925,6 +2426,7 @@ impl App {
                 let r = ((x - bx) as f64 / bw as f64).clamp(0.0, 1.0);
                 if self.duration > 0.0 {
                     self.pos = self.duration * r;
+                    self.last_pos_for_stats = self.pos;
                 }
                 self.audio.send(Command::Seek(r));
                 self.audio.send(Command::Poll);
@@ -1958,6 +2460,24 @@ impl App {
                     let total_h = (self.h - auth::DECK_H - top - 8).max(40);
                     let r = ((y - top) as f64 / total_h as f64).clamp(0.0, 1.0);
                     self.settings_scroll = (r * max_scroll as f64).round() as i32;
+                }
+            }
+            Action::ScrollStats => {
+                let max_scroll = self.stats_max_scroll();
+                if max_scroll > 0 {
+                    let top = 100;
+                    let total_h = (self.h - auth::DECK_H - top - 8).max(40);
+                    let r = ((y - top) as f64 / total_h as f64).clamp(0.0, 1.0);
+                    self.stats_scroll = (r * max_scroll as f64).round() as i32;
+                }
+            }
+            Action::ScrollLyrics => {
+                let max_scroll = self.lyrics_max_scroll();
+                if max_scroll > 0 {
+                    let top = 92;
+                    let total_h = (self.h - auth::DECK_H - top - 12).max(40);
+                    let r = ((y - top) as f64 / total_h as f64).clamp(0.0, 1.0);
+                    self.lyrics_scroll = (r * max_scroll as f64).round() as i32;
                 }
             }
             _ => {}
@@ -2047,6 +2567,7 @@ impl App {
             Remember => self.remember = !self.remember,
             Logout => {
                 if !self.busy {
+                    self.sync_vk_broadcast(true);
                     if self.from_api {
                         self.stop();
                     }
@@ -2054,6 +2575,7 @@ impl App {
                     self.images.clear();
                     self.cache.clear();
                     self.added_vk.clear();
+                    self.my_playlists.clear();
                     self.account = None;
                     self.auth_tab = crate::app::AuthTab::Phone;
                     self.auth_stage = AuthStage::Normal;
@@ -2087,22 +2609,259 @@ impl App {
                 let (Some(acc), Some(t)) = (self.account.clone(), self.api.get(i).cloned()) else {
                     return;
                 };
-                if let Some(ids) = t.path.strip_prefix("vk:") {
-                    if let Some((o, id)) = ids.split_once('_') {
-                        if let (Ok(owner_id), Ok(audio_id)) = (o.parse::<i64>(), id.parse::<i64>())
-                        {
-                            let tx = self.sender.clone();
-                            let h = self.hwnd as usize;
-                            let path = t.path.clone();
-                            std::thread::spawn(move || {
-                                let res = vk::add_audio(&acc, owner_id, audio_id);
-                                let _ = tx.send(Reply::Added(path, res));
-                                post(h as _, BATCH, 0, 0);
-                            });
-                        }
+                if let Some((owner_id, audio_id)) = vk::parse_vk_ids(&t.path) {
+                    let tx = self.sender.clone();
+                    let h = self.hwnd as usize;
+                    let path = t.path.clone();
+                    std::thread::spawn(move || {
+                        let res = vk::add_audio(&acc, owner_id, audio_id);
+                        let _ = tx.send(Reply::Added(path, res));
+                        post(h as _, BATCH, 0, 0);
+                    });
+                }
+            }
+            DeleteVkTrack(i) => {
+                let (Some(acc), Some(t)) = (self.account.clone(), self.api.get(i).cloned()) else {
+                    return;
+                };
+                if let Some((owner_id, audio_id)) = vk::parse_vk_ids(&t.path) {
+                    let tx = self.sender.clone();
+                    let h = self.hwnd as usize;
+                    let path = t.path.clone();
+                    std::thread::spawn(move || {
+                        let res = vk::delete_audio(&acc, owner_id, audio_id);
+                        let _ = tx.send(Reply::Deleted(path, res));
+                        post(h as _, BATCH, 0, 0);
+                    });
+                }
+            }
+            PlayNext(i) => self.play_next(i),
+            SimilarTracks(i) => {
+                let Some(t) = self.api.get(i).cloned() else {
+                    return;
+                };
+                if let Some((owner, id)) = vk::parse_vk_ids(&t.path) {
+                    self.lyrics_open = false;
+                    let section = vk::Section::Similar {
+                        target: format!("{owner}_{id}"),
+                        title: format!("Похожие: {}", t.title),
+                    };
+                    self.load(section, false);
+                }
+            }
+            SimilarCurrent => {
+                if self.account.is_none() {
+                    return;
+                }
+                if let Some(t) = self.track().cloned() {
+                    if let Some((owner, id)) = vk::parse_vk_ids(&t.path) {
+                        self.lyrics_open = false;
+                        self.page = crate::app::Page::VkForYou;
+                        let section = vk::Section::Similar {
+                            target: format!("{owner}_{id}"),
+                            title: format!("Похожие: {}", t.title),
+                        };
+                        self.load(section, false);
                     }
                 }
             }
+            ToggleLyrics => {
+                if self.lyrics_open {
+                    self.lyrics_open = false;
+                } else if let Some(t) = self.track().cloned() {
+                    if self
+                        .lyrics_data
+                        .as_ref()
+                        .is_some_and(|l| l.track_path == t.path)
+                    {
+                        self.lyrics_open = true;
+                    } else {
+                        self.open_lyrics_for(t);
+                    }
+                } else {
+                    self.status = "Включите трек, чтобы посмотреть текст".into();
+                }
+            }
+            OpenTrackLyrics(i) => {
+                if let Some(t) = self.visible_tracks().get(i).cloned() {
+                    if t.album.is_none() {
+                        self.open_lyrics_for(t);
+                    }
+                }
+            }
+            CycleSpeed => {
+                self.settings.playback_rate =
+                    settings::next_playback_rate(self.settings.playback_rate);
+                let _ = self.settings.save();
+                self.audio.send(Command::Rate(self.settings.playback_rate));
+            }
+            ToggleNormalize => {
+                self.settings.normalize_volume = !self.settings.normalize_volume;
+                let _ = self.settings.save();
+                self.audio
+                    .send(Command::Normalize(self.settings.normalize_volume));
+            }
+            ToggleVkBroadcast => {
+                self.settings.vk_broadcast = !self.settings.vk_broadcast;
+                let _ = self.settings.save();
+                self.sync_vk_broadcast(!self.settings.vk_broadcast);
+                self.status = if self.settings.vk_broadcast {
+                    "Трансляция в статус VK включена".into()
+                } else {
+                    "Трансляция в статус VK выключена".into()
+                };
+            }
+            ToggleDiscordRpc => {
+                self.settings.discord_rpc = !self.settings.discord_rpc;
+                let _ = self.settings.save();
+                self.discord.configure(
+                    self.settings.discord_rpc,
+                    self.settings.discord_client_id.clone(),
+                );
+                self.sync_external_status();
+            }
+            OpenCreatePlaylist => {
+                if self.account.is_some() {
+                    self.modal = Modal::CreatePlaylist;
+                    auth::layout(self);
+                    auth::clear(self.edit_primary);
+                    auth::focus(self.edit_primary);
+                }
+            }
+            OpenRenamePlaylist(owner, id) => {
+                let current_name = if let vk::Section::Album {
+                    owner: cur_o,
+                    id: cur_id,
+                    name,
+                    ..
+                } = &self.section
+                {
+                    if *cur_o == owner && *cur_id == id {
+                        name.clone()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    self.my_playlists
+                        .iter()
+                        .find(|(o, pid, _)| *o == owner && *pid == id)
+                        .map(|(_, _, n)| n.clone())
+                        .unwrap_or_default()
+                };
+                self.open_playlist_rename(owner, id, current_name);
+            }
+            OpenDeletePlaylist(owner, id) => {
+                let name = if let vk::Section::Album {
+                    owner: cur_o,
+                    id: cur_id,
+                    name,
+                    ..
+                } = &self.section
+                {
+                    if *cur_o == owner && *cur_id == id {
+                        name.clone()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    self.my_playlists
+                        .iter()
+                        .find(|(o, pid, _)| *o == owner && *pid == id)
+                        .map(|(_, _, n)| n.clone())
+                        .unwrap_or_default()
+                };
+                self.open_playlist_delete(owner, id, name);
+            }
+            ModalCancel => {
+                self.modal = Modal::None;
+                auth::layout(self);
+            }
+            ModalConfirm => {
+                let Some(acc) = self.account.clone() else {
+                    self.modal = Modal::None;
+                    auth::layout(self);
+                    return;
+                };
+                let modal = std::mem::replace(&mut self.modal, Modal::None);
+                match modal {
+                    Modal::None => {}
+                    Modal::CreatePlaylist => {
+                        let title = auth::read(self.edit_primary);
+                        auth::layout(self);
+                        if title.is_empty() {
+                            self.status = "Введите название плейлиста".into();
+                            return;
+                        }
+                        self.status = "Создаю плейлист…".into();
+                        let tx = self.sender.clone();
+                        let h = self.hwnd as usize;
+                        let name_copy = title.clone();
+                        std::thread::spawn(move || {
+                            let res = vk::create_playlist(&acc, &title);
+                            let _ = tx.send(Reply::PlaylistCreated(name_copy, res));
+                            post(h as _, BATCH, 0, 0);
+                        });
+                    }
+                    Modal::RenamePlaylist { owner, id, .. } => {
+                        let title = auth::read(self.edit_primary);
+                        auth::layout(self);
+                        if title.is_empty() {
+                            self.status = "Введите название плейлиста".into();
+                            return;
+                        }
+                        self.status = "Переименовываю плейлист…".into();
+                        let tx = self.sender.clone();
+                        let h = self.hwnd as usize;
+                        let name_copy = title.clone();
+                        std::thread::spawn(move || {
+                            let res = vk::edit_playlist(&acc, owner, id, &title);
+                            let _ = tx.send(Reply::PlaylistEdited(owner, id, name_copy, res));
+                            post(h as _, BATCH, 0, 0);
+                        });
+                    }
+                    Modal::ConfirmDeletePlaylist { owner, id, .. } => {
+                        auth::layout(self);
+                        self.status = "Удаляю плейлист…".into();
+                        let tx = self.sender.clone();
+                        let h = self.hwnd as usize;
+                        std::thread::spawn(move || {
+                            let res = vk::delete_playlist(&acc, owner, id);
+                            let _ = tx.send(Reply::PlaylistDeleted(owner, id, res));
+                            post(h as _, BATCH, 0, 0);
+                        });
+                    }
+                }
+            }
+            AddTrackToPlaylist(track_idx, pl_owner, pl_id) => {
+                let (Some(acc), Some(t)) = (self.account.clone(), self.api.get(track_idx).cloned())
+                else {
+                    return;
+                };
+                if let Some((owner_id, audio_id)) = vk::parse_vk_ids(&t.path) {
+                    let pl_name = self
+                        .my_playlists
+                        .iter()
+                        .find(|(o, id, _)| *o == pl_owner && *id == pl_id)
+                        .map(|(_, _, n)| n.clone())
+                        .unwrap_or_else(|| "плейлист".into());
+                    let audio_str = format!("{owner_id}_{audio_id}");
+                    let tx = self.sender.clone();
+                    let h = self.hwnd as usize;
+                    std::thread::spawn(move || {
+                        let res = vk::add_to_playlist(&acc, pl_owner, pl_id, &audio_str);
+                        let _ = tx.send(Reply::AddedToPlaylist(pl_name, res));
+                        post(h as _, BATCH, 0, 0);
+                    });
+                }
+            }
+            ResetStats => {
+                self.stats.reset();
+                self.stats_scroll = 0;
+                let _ = self.stats.save();
+                self.status = "Статистика сброшена".into();
+            }
+            OpenGithubRepo => settings::open_url("https://github.com/DXR1DXR/VKA"),
+            OpenGithubIssues => settings::open_url("https://github.com/DXR1DXR/VKA/issues"),
             Toggle => {
                 if self.now.is_some() {
                     self.audio.send(Command::Toggle);
@@ -2182,7 +2941,7 @@ impl App {
                 }
             }
             Seek | Volume => self.act_drag(a, x, 0),
-            ScrollTrack | ScrollSettings => {}
+            ScrollTrack | ScrollSettings | ScrollStats | ScrollLyrics => {}
             Search => self.search = true,
             Clear => {
                 self.query.clear();

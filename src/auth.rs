@@ -1,5 +1,5 @@
 use crate::{
-    app::{AuthStage, AuthTab},
+    app::{AuthStage, AuthTab, Modal},
     *,
 };
 use windows_sys::Win32::Security::Credentials::*;
@@ -18,6 +18,14 @@ pub const SIDEBAR_W: i32 = 224;
 pub const DECK_H: i32 = 88;
 pub const AUTH_CARD_W: i32 = 640;
 pub const AUTH_CARD_H: i32 = 430;
+pub const MODAL_W: i32 = 420;
+pub const MODAL_H: i32 = 188;
+
+pub fn modal_origin(w: i32, h: i32) -> (i32, i32) {
+    let area_w = (w - SIDEBAR_W).max(MODAL_W + 32);
+    let area_h = (h - DECK_H).max(MODAL_H + 32);
+    (SIDEBAR_W + (area_w - MODAL_W) / 2, (area_h - MODAL_H) / 2)
+}
 
 pub fn auth_card_origin(w: i32, h: i32) -> (i32, i32) {
     let area_w = (w - SIDEBAR_W).max(AUTH_CARD_W + 32);
@@ -190,6 +198,15 @@ pub fn clear(e: HWND) {
     }
 }
 
+pub fn set_text(e: HWND, s: &str) {
+    if e.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowTextW(e, wide(s).as_ptr());
+    }
+}
+
 pub fn read(e: HWND) -> String {
     if e.is_null() {
         return String::new();
@@ -232,6 +249,22 @@ pub fn focus(e: HWND) {
 }
 
 pub fn layout(a: &App) {
+    if matches!(
+        a.modal,
+        Modal::CreatePlaylist | Modal::RenamePlaylist { .. }
+    ) {
+        let (mx, my) = modal_origin(a.w, a.h);
+        if !a.edit_primary.is_null() {
+            place(a.edit_primary, a, mx + 36, my + 74 + 9, MODAL_W - 72, 20);
+        }
+        hide(a.edit_secret);
+        return;
+    }
+    if a.modal != Modal::None {
+        hide(a.edit_primary);
+        hide(a.edit_secret);
+        return;
+    }
     let show_auth = a.page.is_vk() && a.account.is_none();
     if !show_auth {
         hide(a.edit_primary);

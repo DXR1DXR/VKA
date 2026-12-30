@@ -2,26 +2,36 @@
 mod app;
 mod auth;
 mod captcha_view;
+mod discord;
 mod library;
+mod lyrics;
 mod player;
 mod qr;
 mod queue;
 mod settings;
+mod stats;
+mod taskbar;
 mod ui;
 mod updater;
 mod vk;
-use app::{Action, App, Page};
+use app::{Action, App, Modal, Page};
 use player::Command;
 use std::{
     cell::RefCell,
     mem::{size_of, zeroed},
     path::PathBuf,
     ptr::{null, null_mut},
+    sync::atomic::{AtomicU32, Ordering},
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
-    System::{Com::*, LibraryLoader::GetModuleHandleW},
+    System::{
+        Com::*,
+        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+        LibraryLoader::GetModuleHandleW,
+        Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+    },
     UI::{
         Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
         WindowsAndMessaging::*,
@@ -34,6 +44,33 @@ const OPEN_FILE: u32 = WM_APP + 3;
 const SAVE_FILE: u32 = WM_APP + 4;
 const TRAY: u32 = WM_APP + 6;
 const CLASS: &str = "VKA.Desktop.1";
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+pub fn copy_to_clipboard(h: usize, text: &str) -> bool {
+    unsafe {
+        if OpenClipboard(h as HWND) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let w = wide(text);
+        let bytes = w.len() * 2;
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if mem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(mem) as *mut u16;
+        if ptr.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
+        GlobalUnlock(mem);
+        let ok = !SetClipboardData(13, mem).is_null();
+        CloseClipboard();
+        ok
+    }
+}
 
 thread_local! {
     static STATE: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -152,18 +189,29 @@ fn rgb_ref(c: u32) -> u32 {
 }
 
 fn key(a: &mut App, key: u16) {
+    if a.modal != Modal::None {
+        if key == VK_ESCAPE {
+            a.act(Action::ModalCancel, 0);
+        } else if key == VK_RETURN {
+            a.act(Action::ModalConfirm, 0);
+        }
+        return;
+    }
     let ctrl = unsafe { GetKeyState(VK_CONTROL.into()) < 0 };
     if ctrl {
         match key {
             VK_O => a.act(Action::Add, 0),
             VK_F => {
+                a.lyrics_open = false;
                 if a.page.is_vk() && a.account.is_some() {
                     a.go(Page::VkSearch);
                 } else {
                     a.search = true;
                 }
             }
-            VK_S if !a.page.is_vk() && a.page != Page::Settings => a.act(Action::Export, 0),
+            VK_S if !a.page.is_vk() && !matches!(a.page, Page::Settings | Page::Stats) => {
+                a.act(Action::Export, 0)
+            }
             _ => {}
         }
         return;
@@ -207,15 +255,253 @@ fn key(a: &mut App, key: u16) {
             a.audio.send(Command::Volume(a.volume));
         }
         VK_ESCAPE => {
-            a.query.clear();
-            a.filter();
+            if a.lyrics_open {
+                a.lyrics_open = false;
+            } else {
+                a.query.clear();
+                a.filter();
+            }
         }
         _ => {}
     }
 }
 
+unsafe fn show_track_context_menu(h: HWND, x: i32, y: i32) {
+    let mut snapshot = None;
+    change(|a| {
+        let Some(row_idx) = a.row_at(x, y) else {
+            return;
+        };
+        let Some(t) = a.visible_tracks().get(row_idx).cloned() else {
+            return;
+        };
+        let is_selected = a.selected(row_idx);
+        let playing = a.playing;
+        let is_vk_mine = a.section == vk::Section::Mine;
+        let my_uid = a.account.as_ref().map(|acc| acc.id);
+        let liked = a.library.liked.contains(&t.path);
+        let has_saved = !t.remote() || a.library.saved_cache.contains_key(&t.path);
+        let playlists = a.my_playlists.clone();
+        snapshot = Some((
+            row_idx,
+            t,
+            is_selected,
+            playing,
+            is_vk_mine,
+            my_uid,
+            liked,
+            has_saved,
+            playlists,
+        ));
+    });
+    let Some((row_idx, t, is_selected, playing, is_vk_mine, my_uid, liked, has_saved, playlists)) =
+        snapshot
+    else {
+        return;
+    };
+
+    let menu = CreatePopupMenu();
+    let mut sub_pl: HMENU = null_mut();
+    const ID_PLAY: usize = 101;
+    const ID_PLAY_NEXT: usize = 102;
+    const ID_ADD_VK: usize = 103;
+    const ID_DEL_VK: usize = 104;
+    const ID_SIMILAR: usize = 105;
+    const ID_LYRICS: usize = 106;
+    const ID_LIKE: usize = 107;
+    const ID_REMOVE_LOCAL: usize = 108;
+    const ID_REVEAL: usize = 109;
+    const ID_COPY: usize = 110;
+    const ID_PL_RENAME: usize = 111;
+    const ID_PL_DELETE: usize = 112;
+    const ID_PL_ADD_BASE: usize = 1000;
+
+    if let Some(vk::Section::Album { owner, .. }) = &t.album {
+        AppendMenuW(menu, MF_STRING, ID_PLAY, wide("Открыть плейлист").as_ptr());
+        if my_uid == Some(*owner) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_PL_RENAME,
+                wide("Переименовать…").as_ptr(),
+            );
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_PL_DELETE,
+                wide("Удалить плейлист").as_ptr(),
+            );
+        }
+    } else if t.album.is_some() {
+        AppendMenuW(menu, MF_STRING, ID_PLAY, wide("Открыть").as_ptr());
+    } else {
+        let play_lbl = if is_selected && playing {
+            "Пауза"
+        } else {
+            "Воспроизвести"
+        };
+        AppendMenuW(menu, MF_STRING, ID_PLAY, wide(play_lbl).as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_PLAY_NEXT,
+            wide("Играть следующим").as_ptr(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+        if t.remote() {
+            if is_vk_mine {
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_DEL_VK,
+                    wide("Удалить из «Моей музыки»").as_ptr(),
+                );
+            } else {
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_ADD_VK,
+                    wide("Добавить в «Мою музыку»").as_ptr(),
+                );
+            }
+            if !playlists.is_empty() {
+                sub_pl = CreatePopupMenu();
+                for (idx, (_, _, name)) in playlists.iter().take(40).enumerate() {
+                    AppendMenuW(sub_pl, MF_STRING, ID_PL_ADD_BASE + idx, wide(name).as_ptr());
+                }
+                AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    sub_pl as usize,
+                    wide("Добавить в плейлист").as_ptr(),
+                );
+            }
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_SIMILAR,
+                wide("Похожие треки (радио)").as_ptr(),
+            );
+        } else {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_LIKE,
+                wide(if liked {
+                    "Убрать из избранного"
+                } else {
+                    "В избранное"
+                })
+                .as_ptr(),
+            );
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_REMOVE_LOCAL,
+                wide("Удалить из медиатеки").as_ptr(),
+            );
+        }
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_LYRICS, wide("Текст песни").as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_COPY,
+            wide("Копировать название").as_ptr(),
+        );
+        if has_saved {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_REVEAL,
+                wide("Показать в проводнике").as_ptr(),
+            );
+        }
+    }
+
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(h);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        h,
+        null(),
+    ) as usize;
+    if !sub_pl.is_null() {
+        DestroyMenu(sub_pl);
+    }
+    DestroyMenu(menu);
+
+    match cmd {
+        ID_PLAY => change(|a| a.act(Action::Play(row_idx), 0)),
+        ID_PLAY_NEXT => change(|a| a.act(Action::PlayNext(row_idx), 0)),
+        ID_ADD_VK => change(|a| a.act(Action::AddVkTrack(row_idx), 0)),
+        ID_DEL_VK => change(|a| a.act(Action::DeleteVkTrack(row_idx), 0)),
+        ID_SIMILAR => change(|a| a.act(Action::SimilarTracks(row_idx), 0)),
+        ID_LYRICS => change(|a| a.act(Action::OpenTrackLyrics(row_idx), 0)),
+        ID_LIKE => change(|a| a.act(Action::Like(row_idx), 0)),
+        ID_REMOVE_LOCAL => change(|a| a.act(Action::Remove(row_idx), 0)),
+        ID_REVEAL => change(|a| a.reveal_track_file(row_idx)),
+        ID_COPY => change(|a| a.copy_track_title(row_idx)),
+        ID_PL_RENAME => {
+            if let Some(vk::Section::Album {
+                owner, id, name, ..
+            }) = t.album
+            {
+                change(|a| a.open_playlist_rename(owner, id, name));
+            }
+        }
+        ID_PL_DELETE => {
+            if let Some(vk::Section::Album {
+                owner, id, name, ..
+            }) = t.album
+            {
+                change(|a| a.open_playlist_delete(owner, id, name));
+            }
+        }
+        c if c >= ID_PL_ADD_BASE => {
+            if let Some((pl_o, pl_id, _)) = playlists.get(c - ID_PL_ADD_BASE) {
+                let (o, id) = (*pl_o, *pl_id);
+                change(|a| a.act(Action::AddTrackToPlaylist(row_idx, o, id), 0));
+            }
+        }
+        _ => {}
+    }
+    refresh(h);
+}
+
 unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if tb_msg != 0 && msg == tb_msg {
+        change(|a| a.taskbar.init(h, a.playing));
+        return 0;
+    }
     match msg {
+        WM_COMMAND => {
+            let code = ((wp >> 16) & 0xFFFF) as u16;
+            let id = (wp & 0xFFFF) as u32;
+            if code == taskbar::THBN_CLICKED {
+                change(|a| {
+                    match id {
+                        taskbar::BTN_PREV => a.act(Action::Prev, 0),
+                        taskbar::BTN_TOGGLE => a.act(Action::Toggle, 0),
+                        taskbar::BTN_NEXT => a.act(Action::Next, 0),
+                        _ => {}
+                    }
+                    a.tick();
+                });
+                refresh(h);
+                return 0;
+            }
+            return DefWindowProcW(h, msg, wp, lp);
+        }
         WM_GETMINMAXINFO => {
             let m = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(h) as i32;
@@ -343,6 +629,8 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
                                 | Action::Volume
                                 | Action::ScrollTrack
                                 | Action::ScrollSettings
+                                | Action::ScrollStats
+                                | Action::ScrollLyrics
                         ) {
                             a.dragging = Some(act);
                             capture = true;
@@ -370,13 +658,31 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
                 ReleaseCapture();
             }
         }
+        WM_RBUTTONUP => {
+            let mut scale = 1.0;
+            change(|a| scale = a.scale);
+            let x = ((lp as i16) as f64 / scale) as i32;
+            let y = ((lp >> 16) as i16 as f64 / scale) as i32;
+            show_track_context_menu(h, x, y);
+        }
         WM_MOUSEWHEEL => {
             change(|a| {
                 let up = (wp >> 16) as i16 > 0;
-                if a.page == Page::Settings {
+                if a.modal != Modal::None {
+                    return;
+                }
+                if a.lyrics_open {
+                    let delta = if up { -48 } else { 48 };
+                    let max_scroll = a.lyrics_max_scroll();
+                    a.lyrics_scroll = (a.lyrics_scroll + delta).clamp(0, max_scroll);
+                } else if a.page == Page::Settings {
                     let delta = if up { -48 } else { 48 };
                     let max_scroll = a.settings_max_scroll();
                     a.settings_scroll = (a.settings_scroll + delta).clamp(0, max_scroll);
+                } else if a.page == Page::Stats {
+                    let delta = if up { -48 } else { 48 };
+                    let max_scroll = a.stats_max_scroll();
+                    a.stats_scroll = (a.stats_scroll + delta).clamp(0, max_scroll);
                 } else {
                     a.offset = if up {
                         a.offset.saturating_sub(3)
@@ -478,17 +784,43 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
         TRAY => match lp as u32 {
             WM_LBUTTONUP => restore(h),
             WM_RBUTTONUP => {
+                let mut now_label: Option<String> = None;
+                let mut is_playing = false;
+                change(|a| {
+                    now_label = a.track().map(|t| t.label());
+                    is_playing = a.playing;
+                });
                 let menu = CreatePopupMenu();
                 let mut p = zeroed();
                 GetCursorPos(&mut p);
-                for (id, name) in [
-                    (1, "Открыть VKA"),
-                    (2, "Воспроизведение / пауза"),
-                    (3, "Следующий"),
-                    (4, "Выход"),
-                ] {
-                    AppendMenuW(menu, MF_STRING, id, wide(name).as_ptr());
+                if let Some(lbl) = now_label {
+                    let short: String = if lbl.chars().count() > 42 {
+                        let mut s: String = lbl.chars().take(41).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        lbl
+                    };
+                    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&short).as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 }
+                AppendMenuW(menu, MF_STRING, 1, wide("Открыть VKA").as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    2,
+                    wide(if is_playing {
+                        "Пауза"
+                    } else {
+                        "Воспроизвести"
+                    })
+                    .as_ptr(),
+                );
+                AppendMenuW(menu, MF_STRING, 5, wide("Предыдущий").as_ptr());
+                AppendMenuW(menu, MF_STRING, 3, wide("Следующий").as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, 4, wide("Выход").as_ptr());
                 SetForegroundWindow(h);
                 let cmd = TrackPopupMenu(
                     menu,
@@ -502,22 +834,16 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
                 DestroyMenu(menu);
                 match cmd {
                     1 => restore(h),
-                    2 | 3 => change(|a| {
-                        a.act(
-                            if cmd == 2 {
-                                Action::Toggle
-                            } else {
-                                Action::Next
-                            },
-                            0,
-                        );
-                    }),
+                    2 => change(|a| a.act(Action::Toggle, 0)),
+                    3 => change(|a| a.act(Action::Next, 0)),
+                    5 => change(|a| a.act(Action::Prev, 0)),
                     4 => {
                         change(|a| a.force_exit = true);
                         post(h, WM_CLOSE, 0, 0);
                     }
                     _ => {}
                 }
+                refresh(h);
             }
             _ => {}
         },
@@ -527,6 +853,8 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
                 if a.settings.hide_to_tray_on_close && a.tray_ok && !a.force_exit {
                     hide_instead = true;
                 } else {
+                    a.sync_vk_broadcast(true);
+                    a.discord.shutdown();
                     a.save();
                     let _ = a.settings.save();
                     auth::clear(a.edit_primary);
@@ -562,7 +890,31 @@ fn main() {
             return;
         }
         let instance = GetModuleHandleW(null());
-        let icon = LoadIconW(instance, std::ptr::without_provenance(1));
+        TASKBAR_CREATED_MSG.store(
+            RegisterWindowMessageW(wide("TaskbarButtonCreated").as_ptr()),
+            Ordering::Relaxed,
+        );
+        let icon_big = LoadImageW(
+            instance,
+            std::ptr::without_provenance(1),
+            IMAGE_ICON,
+            32,
+            32,
+            0,
+        ) as HICON;
+        let icon_small = LoadImageW(
+            instance,
+            std::ptr::without_provenance(1),
+            IMAGE_ICON,
+            16,
+            16,
+            0,
+        ) as HICON;
+        let icon = if !icon_big.is_null() {
+            icon_big
+        } else {
+            LoadIconW(instance, std::ptr::without_provenance(1))
+        };
         let wc = WNDCLASSW {
             hInstance: instance,
             lpfnWndProc: Some(window),
@@ -593,6 +945,12 @@ fn main() {
             alert(h, "Не удалось открыть VKA");
             return;
         }
+        if !icon_small.is_null() {
+            SendMessageW(h, WM_SETICON, ICON_SMALL as usize, icon_small as isize);
+        }
+        if !icon_big.is_null() {
+            SendMessageW(h, WM_SETICON, ICON_BIG as usize, icon_big as isize);
+        }
         let mut a = App::new(h);
         let dark: i32 = if a.settings.theme.palette().is_light {
             0
@@ -622,11 +980,20 @@ fn main() {
         }
 
         STATE.with(|s| *s.borrow_mut() = Some(a));
-        let tray_ok = tray(h, icon, NIM_ADD);
+        let tray_ok = tray(
+            h,
+            if !icon_small.is_null() {
+                icon_small
+            } else {
+                icon
+            },
+            NIM_ADD,
+        );
         change(|a| a.tray_ok = tray_ok);
         DragAcceptFiles(h, 1);
         ShowWindow(h, SW_SHOW);
         change(|a| {
+            a.taskbar.init(h, a.playing);
             auth::layout(a);
             if a.account.is_none() && a.page.is_vk() && !a.busy {
                 a.maybe_auto_qr();
@@ -638,13 +1005,31 @@ fn main() {
         UpdateWindow(h);
         let mut msg = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if (msg.hwnd == edit_primary || msg.hwnd == edit_secret)
-                && msg.message == WM_KEYDOWN
-                && msg.wParam == VK_RETURN as usize
-            {
-                change(|a| a.act(Action::LoginSubmit, 0));
-                refresh(h);
-                continue;
+            if (msg.hwnd == edit_primary || msg.hwnd == edit_secret) && msg.message == WM_KEYDOWN {
+                if msg.wParam == VK_RETURN as usize {
+                    change(|a| {
+                        if a.modal != Modal::None {
+                            a.act(Action::ModalConfirm, 0);
+                        } else {
+                            a.act(Action::LoginSubmit, 0);
+                        }
+                    });
+                    refresh(h);
+                    continue;
+                }
+                if msg.wParam == VK_ESCAPE as usize {
+                    let mut closed_modal = false;
+                    change(|a| {
+                        if a.modal != Modal::None {
+                            a.act(Action::ModalCancel, 0);
+                            closed_modal = true;
+                        }
+                    });
+                    if closed_modal {
+                        refresh(h);
+                        continue;
+                    }
+                }
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

@@ -14,6 +14,10 @@ pub struct Track {
     pub subtitle: String,
     pub artist: String,
     pub seconds: u64,
+    #[serde(default)]
+    pub gain_db: Option<f32>,
+    #[serde(skip)]
+    pub lyrics_id: i64,
     #[serde(skip)]
     pub stream: String,
     #[serde(skip)]
@@ -165,6 +169,7 @@ pub fn read(paths: Vec<PathBuf>) -> Vec<Track> {
                     if let Some(x) = tag.artist() {
                         t.artist = x.to_string()
                     }
+                    t.gain_db = extract_gain_db(tag);
                 }
             }
             t
@@ -179,6 +184,49 @@ fn ext(p: &Path) -> String {
 }
 fn probe(p: &Path) -> Option<lofty::file::TaggedFile> {
     Probe::open(p).ok()?.guess_file_type().ok()?.read().ok()
+}
+
+pub fn parse_gain_str(raw: &str) -> Option<f32> {
+    let s = raw.trim();
+    let token = s.split_whitespace().next().unwrap_or(s);
+    let cleaned = token.trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != '-');
+    let val = cleaned.parse::<f32>().ok()?;
+    val.is_finite().then(|| val.clamp(-24.0, 24.0))
+}
+
+fn extract_gain_db(tag: &lofty::tag::Tag) -> Option<f32> {
+    for item in tag.items() {
+        let Some(text) = item.value().text() else {
+            continue;
+        };
+        let key_str = format!("{:?}", item.key()).to_ascii_uppercase();
+        if key_str.contains("REPLAYGAIN_TRACK_GAIN") {
+            if let Some(db) = parse_gain_str(text) {
+                return Some(db);
+            }
+        }
+        if key_str.contains("R128_TRACK_GAIN") {
+            if let Ok(q78) = text.trim().parse::<i32>() {
+                // Opus R128 is Q7.8 dB relative to -23 LUFS; shift +5 dB toward -18 LUFS ReplayGain target
+                return Some(((q78 as f32) / 256.0 + 5.0).clamp(-24.0, 24.0));
+            }
+        }
+        if key_str.contains("ITUNNORM") {
+            let mut vals = text
+                .split_whitespace()
+                .filter_map(|hex| u32::from_str_radix(hex, 16).ok());
+            if let (Some(a), Some(b)) = (vals.next(), vals.next()) {
+                let peak = a.max(b);
+                if peak > 0 {
+                    let db = -10.0 * ((peak as f32) / 1000.0).log10();
+                    if db.is_finite() {
+                        return Some(db.clamp(-24.0, 24.0));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 pub fn artwork(path: &str) -> Option<Vec<u8>> {
     let file = probe(Path::new(path))?;

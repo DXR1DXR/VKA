@@ -14,12 +14,28 @@ use windows::{
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub enum Command {
-    Open(usize, Box<Track>, u8),
+    Open(usize, Box<Track>, u8, f64, bool),
     Toggle,
     Seek(f64),
     Volume(u8),
+    Rate(f64),
+    Normalize(bool),
     Poll,
     Stop,
+}
+
+/// Computes effective WinRT MediaPlayer volume (0.0..=1.0).
+/// When volume normalization is enabled, applies a -6 dB reference headroom
+/// so quiet tracks with positive ReplayGain can be lifted cleanly without clipping,
+/// while untagged tracks use a consistent -3 dB estimate (typical modern mastering).
+pub fn effective_volume(vol: u8, normalize: bool, gain_db: Option<f32>) -> f64 {
+    let base = (vol.min(100) as f64) / 100.0;
+    if !normalize {
+        return base;
+    }
+    let track_gain = gain_db.unwrap_or(-3.0).clamp(-12.0, 6.0) as f64;
+    let linear = 10.0_f64.powf((track_gain - 6.0) / 20.0);
+    (base * linear).clamp(0.0, 1.0)
 }
 
 pub enum Event {
@@ -83,6 +99,8 @@ fn open(
     id: usize,
     t: &Track,
     vol: u8,
+    rate: f64,
+    normalize: bool,
     tx: &Sender<(usize, Event)>,
 ) -> std::result::Result<MediaPlayer, String> {
     let source = if t.remote() {
@@ -137,7 +155,10 @@ fn open(
     player
         .SetSource(&source)
         .map_err(|e| format!("SetSource: {e}"))?;
-    let _ = player.SetVolume(vol as f64 / 100.0);
+    let _ = player.SetVolume(effective_volume(vol, normalize, t.gain_db));
+    if let Ok(session) = player.PlaybackSession() {
+        let _ = session.SetPlaybackRate(rate.clamp(0.5, 2.0));
+    }
     player.Play().map_err(|e| format!("Play: {e}"))?;
     Ok(player)
 }
@@ -179,18 +200,36 @@ fn bind_controls(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct VolState {
+    vol: u8,
+    normalize: bool,
+    gain_db: Option<f32>,
+}
+
 fn apply(
     p: &MediaPlayer,
     cmd: Command,
     tx: &Sender<(usize, Event)>,
     hwnd: usize,
     id: usize,
+    vs: &mut VolState,
 ) -> Result<()> {
     let session = p.PlaybackSession()?;
     let playing = session.PlaybackState()? == MediaPlaybackState::Playing;
     let duration = session.NaturalDuration()?.Duration.max(0);
     match cmd {
-        Command::Volume(v) => p.SetVolume(v as f64 / 100.0)?,
+        Command::Volume(v) => {
+            vs.vol = v;
+            p.SetVolume(effective_volume(vs.vol, vs.normalize, vs.gain_db))?;
+        }
+        Command::Normalize(norm) => {
+            vs.normalize = norm;
+            p.SetVolume(effective_volume(vs.vol, vs.normalize, vs.gain_db))?;
+        }
+        Command::Rate(r) => {
+            session.SetPlaybackRate(r.clamp(0.5, 2.0))?;
+        }
         Command::Toggle => {
             if playing {
                 p.Pause()?;
@@ -230,6 +269,11 @@ impl Audio {
             }
             let mut player: Option<MediaPlayer> = None;
             let mut id = 0;
+            let mut vs = VolState {
+                vol: 72,
+                normalize: false,
+                gain_db: None,
+            };
             for cmd in cmds {
                 if matches!(cmd, Command::Open(..) | Command::Stop) {
                     if let Some(old) = player.take() {
@@ -238,9 +282,14 @@ impl Audio {
                         let _ = old.Close();
                     }
                 }
-                if let Command::Open(n, t, v) = cmd {
+                if let Command::Open(n, t, v, r, norm) = cmd {
                     id = n;
-                    match open(hwnd, n, &t, v, &events) {
+                    vs = VolState {
+                        vol: v,
+                        normalize: norm,
+                        gain_db: t.gain_db,
+                    };
+                    match open(hwnd, n, &t, v, r, norm, &events) {
                         Ok(p) => {
                             player = Some(p);
                             if !t.remote() {
@@ -252,9 +301,13 @@ impl Audio {
                         Err(e) => emit(&events, hwnd, id, Event::Error(e)),
                     }
                 } else if let Some(p) = &player {
-                    if let Err(e) = apply(p, cmd, &events, hwnd, id) {
+                    if let Err(e) = apply(p, cmd, &events, hwnd, id, &mut vs) {
                         emit(&events, hwnd, id, Event::Error(format!("{e}")));
                     }
+                } else if let Command::Normalize(norm) = cmd {
+                    vs.normalize = norm;
+                } else if let Command::Volume(v) = cmd {
+                    vs.vol = v;
                 }
             }
             if let Some(p) = player {
@@ -275,6 +328,17 @@ impl Audio {
 #[cfg(test)]
 mod playback_tests {
     use super::*;
+
+    #[test]
+    fn volume_normalization_math() {
+        assert!((effective_volume(80, false, Some(-9.0)) - 0.80).abs() < 1e-6);
+        let loud = effective_volume(100, true, Some(-9.0));
+        let normal = effective_volume(100, true, Some(-3.0));
+        let quiet = effective_volume(100, true, Some(6.0));
+        assert!(loud < normal && normal < quiet);
+        assert!((quiet - 1.0).abs() < 1e-6);
+        assert_eq!(effective_volume(0, true, Some(6.0)), 0.0);
+    }
 
     #[test]
     fn adaptive_detection() {
@@ -310,6 +374,8 @@ mod playback_tests {
                 ..Default::default()
             }),
             0,
+            1.0,
+            false,
         ));
         let mut ended = false;
         for _ in 0..30 {

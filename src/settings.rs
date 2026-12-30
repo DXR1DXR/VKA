@@ -9,6 +9,7 @@ pub enum Theme {
     Graphite,
     Obsidian,
     Paper,
+    Light,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -34,6 +35,7 @@ impl Theme {
             Self::Graphite => "Графит",
             Self::Obsidian => "Обсидиан",
             Self::Paper => "Пепел",
+            Self::Light => "Светлая",
         }
     }
 
@@ -84,7 +86,45 @@ impl Theme {
                 accent_fg: 0x1C1C1E,
                 is_light: false,
             },
+            Self::Light => Palette {
+                bg: 0xF5F5F7,
+                sidebar: 0xEBEBEF,
+                surface: 0xFFFFFF,
+                surface_hi: 0xE6E6EC,
+                row_active: 0xDCDCE4,
+                border: 0xD0D0D8,
+                border_soft: 0xE2E2E8,
+                text: 0x161618,
+                muted: 0x5C5C64,
+                faint: 0x8A8A94,
+                accent: 0x1A1A1D,
+                accent_fg: 0xF8F8FA,
+                is_light: true,
+            },
         }
+    }
+}
+
+pub const PLAYBACK_RATES: [f64; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
+
+pub fn next_playback_rate(current: f64) -> f64 {
+    for &r in &PLAYBACK_RATES {
+        if r > current + 0.01 {
+            return r;
+        }
+    }
+    PLAYBACK_RATES[0]
+}
+
+pub fn format_rate(rate: f64) -> String {
+    if (rate - 1.0).abs() < 0.01 {
+        "1×".into()
+    } else if (rate - 2.0).abs() < 0.01 {
+        "2×".into()
+    } else if (rate - 1.5).abs() < 0.01 {
+        "1.5×".into()
+    } else {
+        format!("{rate:.2}×")
     }
 }
 
@@ -100,6 +140,11 @@ pub struct Settings {
     pub restore_last_track: bool,
     pub auto_save_tracks: bool,
     pub auto_update: bool,
+    pub normalize_volume: bool,
+    pub vk_broadcast: bool,
+    pub discord_rpc: bool,
+    pub discord_client_id: String,
+    pub playback_rate: f64,
     pub device_id: String,
 }
 
@@ -115,6 +160,11 @@ impl Default for Settings {
             restore_last_track: true,
             auto_save_tracks: false,
             auto_update: true,
+            normalize_volume: false,
+            vk_broadcast: false,
+            discord_rpc: true,
+            discord_client_id: String::new(),
+            playback_rate: 1.0,
             device_id: String::new(),
         }
     }
@@ -145,6 +195,12 @@ impl Settings {
         if !matches!(s.seek_step_secs, 5 | 10 | 15) {
             s.seek_step_secs = 5;
         }
+        if !PLAYBACK_RATES
+            .iter()
+            .any(|&r| (r - s.playback_rate).abs() < 0.01)
+        {
+            s.playback_rate = 1.0;
+        }
         if s.device_id.len() < 8 {
             s.device_id = generate_device_id();
             let _ = s.save();
@@ -165,6 +221,20 @@ pub fn open_data_folder() {
     let dir = crate::library::home();
     let _ = fs::create_dir_all(&dir);
     let _ = Command::new("explorer.exe").arg(dir).spawn();
+}
+
+pub fn open_url(url: &str) {
+    if url.starts_with("https://github.com/DXR1DXR/VKA") {
+        let _ = Command::new("explorer.exe").arg(url).spawn();
+    }
+}
+
+pub fn reveal_in_explorer(path: &str) {
+    if std::path::Path::new(path).exists() {
+        let _ = Command::new("explorer.exe")
+            .args(["/select,", path])
+            .spawn();
+    }
 }
 
 pub fn apply_autostart(enabled: bool) -> bool {

@@ -110,6 +110,28 @@ impl PlayQueue {
         Some(track_index)
     }
 
+    pub fn insert_next(&mut self, track_index: usize) {
+        if self.order.is_empty() {
+            self.order.push(track_index);
+            self.pos = 0;
+            return;
+        }
+        let target = (self.pos + 1).min(self.order.len());
+        if let Some(existing) = self.order.iter().position(|&t| t == track_index) {
+            if existing == self.pos || existing == target {
+                return;
+            }
+            self.order.remove(existing);
+            if existing < self.pos {
+                self.pos -= 1;
+            }
+            let next_pos = (self.pos + 1).min(self.order.len());
+            self.order.insert(next_pos, track_index);
+        } else {
+            self.order.insert(target, track_index);
+        }
+    }
+
     pub fn advance(&mut self) -> Option<usize> {
         let n = self.order.len();
         if n == 0 {
@@ -307,5 +329,16 @@ mod tests {
         for idx in 3..7 {
             assert!(rest.contains(&idx));
         }
+    }
+
+    #[test]
+    fn insert_next_moves_or_inserts_after_current() {
+        let mut q = PlayQueue::new(4, 11);
+        assert_eq!(q.current(), Some(0));
+        q.insert_next(3);
+        assert_eq!(q.advance(), Some(3));
+        assert_eq!(q.advance(), Some(1));
+        q.insert_next(9);
+        assert_eq!(q.advance(), Some(9));
     }
 }
