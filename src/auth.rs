@@ -176,9 +176,9 @@ pub fn update_font(e: HWND, scale: f64) {
             0,
             0,
             1,
+            4,
             0,
-            0,
-            5,
+            6,
             0,
             wide("Segoe UI").as_ptr(),
         );

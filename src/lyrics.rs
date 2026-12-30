@@ -170,54 +170,49 @@ fn extract_lrclib_entry(v: &Value) -> Option<(Vec<LyricLine>, bool)> {
 }
 
 pub fn fetch(account: Option<&vk::Account>, track: &Track) -> Result<Lyrics, String> {
+    // 1. Prefer VK native lyrics when available (supports both synced timestamps and plain lines)
+    let vk_res = account.and_then(|acc| {
+        let (owner, id) = vk::parse_vk_ids(&track.path)?;
+        vk::get_lyrics(acc, owner, id).ok()
+    });
+    if let Some((lines, true)) = &vk_res {
+        return Ok(Lyrics {
+            track_path: track.path.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            lines: lines.clone(),
+            synced: true,
+            source: "VK (синхр.)".into(),
+        });
+    }
+
+    // 2. Try LRCLIB for synced lyrics (or fallback if VK has no lyrics)
     if let Some((lines, synced)) = fetch_lrclib(track) {
-        if synced {
+        if synced || vk_res.is_none() {
             return Ok(Lyrics {
                 track_path: track.path.clone(),
                 title: track.title.clone(),
                 artist: track.artist.clone(),
                 lines,
-                synced: true,
-                source: "LRCLIB (синхр.)".into(),
+                synced,
+                source: if synced {
+                    "LRCLIB (синхр.)".into()
+                } else {
+                    "LRCLIB".into()
+                },
             });
         }
-        if let (Some(acc), id) = (account, track.lyrics_id) {
-            if id > 0 {
-                if let Ok(text) = vk::get_lyrics(acc, id) {
-                    return Ok(Lyrics {
-                        track_path: track.path.clone(),
-                        title: track.title.clone(),
-                        artist: track.artist.clone(),
-                        lines: parse_plain(&text),
-                        synced: false,
-                        source: "VK".into(),
-                    });
-                }
-            }
-        }
+    }
+
+    if let Some((lines, synced)) = vk_res {
         return Ok(Lyrics {
             track_path: track.path.clone(),
             title: track.title.clone(),
             artist: track.artist.clone(),
             lines,
-            synced: false,
-            source: "LRCLIB".into(),
+            synced,
+            source: "VK".into(),
         });
-    }
-
-    if let (Some(acc), id) = (account, track.lyrics_id) {
-        if id > 0 {
-            if let Ok(text) = vk::get_lyrics(acc, id) {
-                return Ok(Lyrics {
-                    track_path: track.path.clone(),
-                    title: track.title.clone(),
-                    artist: track.artist.clone(),
-                    lines: parse_plain(&text),
-                    synced: false,
-                    source: "VK".into(),
-                });
-            }
-        }
     }
 
     Err("Текст песни не найден".into())

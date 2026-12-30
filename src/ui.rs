@@ -65,10 +65,22 @@ fn blend_px(dst: u32, src: u32, alpha: f32) -> u32 {
         return src;
     }
     let inv = 1.0 - a;
-    let r = (((src >> 16) & 0xFF) as f32 * a + ((dst >> 16) & 0xFF) as f32 * inv + 0.5) as u32;
-    let g = (((src >> 8) & 0xFF) as f32 * a + ((dst >> 8) & 0xFF) as f32 * inv + 0.5) as u32;
-    let b = ((src & 0xFF) as f32 * a + (dst & 0xFF) as f32 * inv + 0.5) as u32;
+    let sr = ((src >> 16) & 0xFF) as f32;
+    let sg = ((src >> 8) & 0xFF) as f32;
+    let sb = (src & 0xFF) as f32;
+    let dr = ((dst >> 16) & 0xFF) as f32;
+    let dg = ((dst >> 8) & 0xFF) as f32;
+    let db = (dst & 0xFF) as f32;
+    let r = (sr * sr * a + dr * dr * inv).sqrt().min(255.0) as u32;
+    let g = (sg * sg * a + dg * dg * inv).sqrt().min(255.0) as u32;
+    let b = (sb * sb * a + db * db * inv).sqrt().min(255.0) as u32;
     (r << 16) | (g << 8) | b
+}
+
+#[inline]
+fn sdf_alpha(dist: f32) -> f32 {
+    let t = ((0.55 - dist) / 1.1).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 pub fn time(s: f64) -> String {
@@ -181,12 +193,12 @@ impl Canvas {
                 let ox = dx.max(0.0);
                 let oy = dy.max(0.0);
                 let dist = (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - rad;
-                let outer_a = (0.5 - dist).clamp(0.0, 1.0);
+                let outer_a = sdf_alpha(dist);
                 if outer_a <= 0.001 {
                     continue;
                 }
                 let out_c = if let Some(bc) = border_c {
-                    let inner_a = (0.5 - (dist + bw)).clamp(0.0, 1.0);
+                    let inner_a = sdf_alpha(dist + bw);
                     blend_px(bc, fill_c, inner_a)
                 } else {
                     fill_c
@@ -300,6 +312,7 @@ impl Canvas {
                 "Segoe UI"
             });
             let fsize = (size as f64 * self.scale).round().max(8.0) as i32;
+            let quality = if icons { 4 } else { 6 };
             let f = CreateFontW(
                 -fsize,
                 0,
@@ -310,9 +323,9 @@ impl Canvas {
                 0,
                 0,
                 1,
+                4,
                 0,
-                0,
-                5,
+                quality,
                 0,
                 name.as_ptr(),
             );
@@ -366,9 +379,9 @@ impl Canvas {
                 0,
                 0,
                 1,
+                4,
                 0,
-                0,
-                5,
+                6,
                 0,
                 name.as_ptr(),
             );
@@ -439,9 +452,9 @@ impl Canvas {
                 0,
                 0,
                 1,
+                4,
                 0,
-                0,
-                5,
+                6,
                 0,
                 name.as_ptr(),
             );
@@ -562,8 +575,93 @@ impl Canvas {
         self.hit(a, x - 4, y - 4, w + 8, h + 8);
     }
 
-    fn photo(&self, data: &[u8], x: i32, y: i32, size: i32) {
-        self.photo_rect(data, 128, 128, x, y, size, size);
+    fn photo_rounded(&self, bgra: &[u8], x: i32, y: i32, size: i32, radius: f32) {
+        const SRC: usize = 128;
+        if size <= 0 || bgra.len() != SRC * SRC * 4 {
+            return;
+        }
+        unsafe {
+            GdiFlush();
+        }
+        let x0 = x as f32 * self.scale as f32;
+        let y0 = y as f32 * self.scale as f32;
+        let fw = size as f32 * self.scale as f32;
+        let rad = self.spf(radius).min(fw * 0.5).max(0.0);
+        let half = fw * 0.5;
+        let cx = x0 + half;
+        let cy = y0 + half;
+
+        let min_x = (x0.floor() as i32 - 1).max(self.clip.left);
+        let max_x = ((x0 + fw).ceil() as i32 + 1).min(self.clip.right);
+        let min_y = (y0.floor() as i32 - 1).max(self.clip.top);
+        let max_y = ((y0 + fw).ceil() as i32 + 1).min(self.clip.bottom);
+
+        let sample = |u: f32, v: f32| -> (f32, f32, f32) {
+            let sx = u.clamp(0.0, (SRC - 1) as f32);
+            let sy = v.clamp(0.0, (SRC - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let y0 = sy.floor() as usize;
+            let x1 = (x0 + 1).min(SRC - 1);
+            let y1 = (y0 + 1).min(SRC - 1);
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+            let i00 = (y0 * SRC + x0) * 4;
+            let i10 = (y0 * SRC + x1) * 4;
+            let i01 = (y1 * SRC + x0) * 4;
+            let i11 = (y1 * SRC + x1) * 4;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let b = bgra[i00] as f32 * w00
+                + bgra[i10] as f32 * w10
+                + bgra[i01] as f32 * w01
+                + bgra[i11] as f32 * w11;
+            let g = bgra[i00 + 1] as f32 * w00
+                + bgra[i10 + 1] as f32 * w10
+                + bgra[i01 + 1] as f32 * w01
+                + bgra[i11 + 1] as f32 * w11;
+            let r = bgra[i00 + 2] as f32 * w00
+                + bgra[i10 + 2] as f32 * w10
+                + bgra[i01 + 2] as f32 * w01
+                + bgra[i11 + 2] as f32 * w11;
+            (r, g, b)
+        };
+
+        for py in min_y..max_y {
+            let dy = ((py as f32 + 0.5) - cy).abs() - (half - rad);
+            let row = (py as usize) * (self.pw as usize);
+            let v1 = ((py as f32 + 0.25) - y0) / fw * (SRC as f32) - 0.5;
+            let v2 = ((py as f32 + 0.75) - y0) / fw * (SRC as f32) - 0.5;
+            for px in min_x..max_x {
+                let dx = ((px as f32 + 0.5) - cx).abs() - (half - rad);
+                let ox = dx.max(0.0);
+                let oy = dy.max(0.0);
+                let dist = (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - rad;
+                let a = sdf_alpha(dist);
+                if a <= 0.001 {
+                    continue;
+                }
+                let u1 = ((px as f32 + 0.25) - x0) / fw * (SRC as f32) - 0.5;
+                let u2 = ((px as f32 + 0.75) - x0) / fw * (SRC as f32) - 0.5;
+                let (r1, g1, b1) = sample(u1, v1);
+                let (r2, g2, b2) = sample(u2, v1);
+                let (r3, g3, b3) = sample(u1, v2);
+                let (r4, g4, b4) = sample(u2, v2);
+                let r = ((r1 + r2 + r3 + r4) * 0.25 + 0.5) as u32;
+                let g = ((g1 + g2 + g3 + g4) * 0.25 + 0.5) as u32;
+                let b = ((b1 + b2 + b3 + b4) * 0.25 + 0.5) as u32;
+                let c = ((r.min(255)) << 16) | ((g.min(255)) << 8) | b.min(255);
+                unsafe {
+                    let dst = self.pixels.add(row + px as usize);
+                    *dst = blend_px(*dst, c, a);
+                }
+            }
+        }
+    }
+
+    fn photo_circle(&self, bgra: &[u8], x: i32, y: i32, size: i32) {
+        self.photo_rounded(bgra, x, y, size, size as f32 * 0.5);
     }
 
     fn photo_rgba(&self, rgba: &[u8], src_w: u32, src_h: u32, x: i32, y: i32, w: i32, h: i32) {
@@ -587,49 +685,62 @@ impl Canvas {
         let min_y = y0.max(self.clip.top);
         let max_y = (y0 + dh).min(self.clip.bottom);
 
-        for py in min_y..max_y {
-            let v = ((py - y0) as f32 + 0.5) / (dh as f32) * (src_h as f32) - 0.5;
-            let sy0 = (v.floor() as i32).clamp(0, src_h as i32 - 1) as usize;
+        let sample = |u: f32, v: f32| -> (f32, f32, f32, f32) {
+            let sx = u.clamp(0.0, (src_w - 1) as f32);
+            let sy = v.clamp(0.0, (src_h - 1) as f32);
+            let sx0 = sx.floor() as usize;
+            let sy0 = sy.floor() as usize;
+            let sx1 = (sx0 + 1).min(src_w as usize - 1);
             let sy1 = (sy0 + 1).min(src_h as usize - 1);
-            let fy = (v - sy0 as f32).clamp(0.0, 1.0);
+            let fx = sx - sx0 as f32;
+            let fy = sy - sy0 as f32;
+            let i00 = (sy0 * src_w as usize + sx0) * 4;
+            let i10 = (sy0 * src_w as usize + sx1) * 4;
+            let i01 = (sy1 * src_w as usize + sx0) * 4;
+            let i11 = (sy1 * src_w as usize + sx1) * 4;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let a = (rgba[i00 + 3] as f32 * w00
+                + rgba[i10 + 3] as f32 * w10
+                + rgba[i01 + 3] as f32 * w01
+                + rgba[i11 + 3] as f32 * w11)
+                / 255.0;
+            let r = rgba[i00] as f32 * w00
+                + rgba[i10] as f32 * w10
+                + rgba[i01] as f32 * w01
+                + rgba[i11] as f32 * w11;
+            let g = rgba[i00 + 1] as f32 * w00
+                + rgba[i10 + 1] as f32 * w10
+                + rgba[i01 + 1] as f32 * w01
+                + rgba[i11 + 1] as f32 * w11;
+            let b = rgba[i00 + 2] as f32 * w00
+                + rgba[i10 + 2] as f32 * w10
+                + rgba[i01 + 2] as f32 * w01
+                + rgba[i11 + 2] as f32 * w11;
+            (r, g, b, a)
+        };
+
+        for py in min_y..max_y {
+            let v1 = ((py - y0) as f32 + 0.25) / (dh as f32) * (src_h as f32) - 0.5;
+            let v2 = ((py - y0) as f32 + 0.75) / (dh as f32) * (src_h as f32) - 0.5;
             let row = (py as usize) * (self.pw as usize);
             for px in min_x..max_x {
-                let u = ((px - x0) as f32 + 0.5) / (dw as f32) * (src_w as f32) - 0.5;
-                let sx0 = (u.floor() as i32).clamp(0, src_w as i32 - 1) as usize;
-                let sx1 = (sx0 + 1).min(src_w as usize - 1);
-                let fx = (u - sx0 as f32).clamp(0.0, 1.0);
-
-                let i00 = (sy0 * src_w as usize + sx0) * 4;
-                let i10 = (sy0 * src_w as usize + sx1) * 4;
-                let i01 = (sy1 * src_w as usize + sx0) * 4;
-                let i11 = (sy1 * src_w as usize + sx1) * 4;
-
-                let w00 = (1.0 - fx) * (1.0 - fy);
-                let w10 = fx * (1.0 - fy);
-                let w01 = (1.0 - fx) * fy;
-                let w11 = fx * fy;
-
-                let a = (rgba[i00 + 3] as f32 * w00
-                    + rgba[i10 + 3] as f32 * w10
-                    + rgba[i01 + 3] as f32 * w01
-                    + rgba[i11 + 3] as f32 * w11)
-                    / 255.0;
+                let u1 = ((px - x0) as f32 + 0.25) / (dw as f32) * (src_w as f32) - 0.5;
+                let u2 = ((px - x0) as f32 + 0.75) / (dw as f32) * (src_w as f32) - 0.5;
+                let (r1, g1, b1, a1) = sample(u1, v1);
+                let (r2, g2, b2, a2) = sample(u2, v1);
+                let (r3, g3, b3, a3) = sample(u1, v2);
+                let (r4, g4, b4, a4) = sample(u2, v2);
+                let a = (a1 + a2 + a3 + a4) * 0.25;
                 if a <= 0.002 {
                     continue;
                 }
-                let r = (rgba[i00] as f32 * w00
-                    + rgba[i10] as f32 * w10
-                    + rgba[i01] as f32 * w01
-                    + rgba[i11] as f32 * w11) as u32;
-                let g = (rgba[i00 + 1] as f32 * w00
-                    + rgba[i10 + 1] as f32 * w10
-                    + rgba[i01 + 1] as f32 * w01
-                    + rgba[i11 + 1] as f32 * w11) as u32;
-                let b = (rgba[i00 + 2] as f32 * w00
-                    + rgba[i10 + 2] as f32 * w10
-                    + rgba[i01 + 2] as f32 * w01
-                    + rgba[i11 + 2] as f32 * w11) as u32;
-                let src = ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+                let r = ((r1 + r2 + r3 + r4) * 0.25 + 0.5) as u32;
+                let g = ((g1 + g2 + g3 + g4) * 0.25 + 0.5) as u32;
+                let b = ((b1 + b2 + b3 + b4) * 0.25 + 0.5) as u32;
+                let src = ((r.min(255)) << 16) | ((g.min(255)) << 8) | b.min(255);
                 unsafe {
                     let dst = self.pixels.add(row + px as usize);
                     *dst = blend_px(*dst, src, a);
@@ -753,7 +864,7 @@ impl Canvas {
                 self.fill(10, card_y, SIDEBAR_W - 20, 50, 9, self.p.surface_hi);
             }
             if let Some(img) = a.images.get(&acc.photo).filter(|b| !b.is_empty()) {
-                self.photo(img, 18, card_y + 9, 32);
+                self.photo_circle(img, 18, card_y + 9, 32);
             } else {
                 let initial = acc
                     .name
@@ -1546,7 +1657,7 @@ impl Canvas {
                 .unwrap_or_else(|| "V".into());
             self.aa_circle(left + 16, y + 16, 40, self.p.surface_hi);
             if let Some(img) = a.images.get(&acc.photo).filter(|b| !b.is_empty()) {
-                self.photo(img, left + 16, y + 16, 40);
+                self.photo_circle(img, left + 16, y + 16, 40);
             } else {
                 self.text_center(&initial, left + 16, y + 16, 40, 40, 16, self.p.text, 600);
             }
@@ -2052,7 +2163,7 @@ impl Canvas {
                 .get(&t.art)
                 .filter(|b| !b.is_empty() && !selected && !hot)
             {
-                self.photo(b, ax, ay, art_sz);
+                self.photo_rounded(b, ax, ay, art_sz, 6.0);
             } else if selected && a.playing {
                 self.fill(ax, ay, art_sz, art_sz, 6, self.p.surface_hi);
                 if hot {
@@ -2345,7 +2456,13 @@ impl Canvas {
             y = self.section_heading("ТОП ИСПОЛНИТЕЛЕЙ", left, y);
             let h = top_artists.len() as i32 * 38 + 8;
             self.box_framed(left, y, card_w, h, 10, self.p.surface, self.p.border);
-            let max_plays = top_artists[0].1.max(1) as f64;
+            let max_plays = top_artists[0].1;
+            let max_secs = top_artists
+                .iter()
+                .map(|(_, _, s)| *s)
+                .max()
+                .unwrap_or(1)
+                .max(1);
             for (idx, (artist, plays, secs)) in top_artists.iter().enumerate() {
                 let ry = y + 4 + idx as i32 * 38;
                 if idx > 0 {
@@ -2373,9 +2490,12 @@ impl Canvas {
                 );
                 let bar_x = left + card_w - 220;
                 let bar_w = 88;
-                let fill_w = ((*plays as f64 / max_plays) * bar_w as f64)
-                    .round()
-                    .clamp(4.0, bar_w as f64) as i32;
+                let ratio = if max_plays > 0 {
+                    *plays as f64 / max_plays as f64
+                } else {
+                    *secs as f64 / max_secs as f64
+                };
+                let fill_w = (ratio * bar_w as f64).round().clamp(4.0, bar_w as f64) as i32;
                 self.fill(bar_x, ry + 16, bar_w, 6, 3, self.p.surface_hi);
                 self.fill(bar_x, ry + 16, fill_w, 6, 3, self.p.accent);
                 let meta = format!("{plays}× · {}", stats::format_duration_human(*secs));
@@ -2783,7 +2903,7 @@ impl Canvas {
             .or_else(|| a.track().and_then(|t| a.images.get(&t.art)))
             .filter(|b| !b.is_empty())
         {
-            self.photo(data, art_x, art_y, art_sz);
+            self.photo_rounded(data, art_x, art_y, art_sz, 8.0);
         } else {
             self.draw_app_icon(art_x, art_y, art_sz);
         }
@@ -2933,7 +3053,7 @@ impl Canvas {
         }
         self.icon_btn(
             Action::ToggleLyrics,
-            "\u{e8d2}",
+            "\u{e8a5}",
             vx - 118,
             y + 28,
             30,

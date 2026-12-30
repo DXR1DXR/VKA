@@ -17,7 +17,7 @@ pub struct Track {
     #[serde(default)]
     pub gain_db: Option<f32>,
     #[serde(skip)]
-    pub lyrics_id: i64,
+    pub has_lyrics: bool,
     #[serde(skip)]
     pub stream: String,
     #[serde(skip)]

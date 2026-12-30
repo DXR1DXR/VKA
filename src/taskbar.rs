@@ -37,54 +37,53 @@ fn fill_tip(dst: &mut [u16; 260], s: &str) {
 fn create_glyph_icon(glyph: Glyph) -> Option<HICON> {
     const SZ: usize = 24;
     let mut pixels = vec![0u32; SZ * SZ];
-    let white: u32 = 0xFFFF_FFFF;
 
-    let mut set_rect = |x0: usize, y0: usize, w: usize, h: usize| {
-        for y in y0..(y0 + h).min(SZ) {
-            for x in x0..(x0 + w).min(SZ) {
-                pixels[y * SZ + x] = white;
+    let in_glyph = |fx: f32, fy: f32| -> bool {
+        match glyph {
+            Glyph::Play => {
+                if !(4.5..=19.5).contains(&fy) || !(6.5..=19.5).contains(&fx) {
+                    return false;
+                }
+                let dy = (fy - 12.0).abs();
+                fx <= 19.2 - dy * 1.55
+            }
+            Glyph::Pause => {
+                (5.0..=19.0).contains(&fy)
+                    && ((6.0..=9.8).contains(&fx) || (14.2..=18.0).contains(&fx))
+            }
+            Glyph::Prev => {
+                let bar = (5.0..=19.0).contains(&fy) && (4.5..=7.2).contains(&fx);
+                let tri = (5.0..=19.0).contains(&fy)
+                    && (9.2..=19.0).contains(&fx)
+                    && fx >= 9.2 + (fy - 12.0).abs() * 1.35;
+                bar || tri
+            }
+            Glyph::Next => {
+                let bar = (5.0..=19.0).contains(&fy) && (16.8..=19.5).contains(&fx);
+                let tri = (5.0..=19.0).contains(&fy)
+                    && (5.0..=14.8).contains(&fx)
+                    && fx <= 14.8 - (fy - 12.0).abs() * 1.35;
+                bar || tri
             }
         }
     };
 
-    match glyph {
-        Glyph::Play => {
-            for y in 4..20 {
-                let dy = (y as f32 + 0.5 - 12.0).abs();
-                let max_x = 19.0 - dy * 1.45;
-                for x in 7..20 {
-                    if (x as f32) <= max_x {
-                        pixels[y * SZ + x] = white;
+    for y in 0..SZ {
+        for x in 0..SZ {
+            let mut hits = 0u32;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let fx = x as f32 + (sx as f32 + 0.5) * 0.25;
+                    let fy = y as f32 + (sy as f32 + 0.5) * 0.25;
+                    if in_glyph(fx, fy) {
+                        hits += 1;
                     }
                 }
             }
-        }
-        Glyph::Pause => {
-            set_rect(6, 5, 4, 14);
-            set_rect(14, 5, 4, 14);
-        }
-        Glyph::Prev => {
-            set_rect(4, 5, 3, 14);
-            for y in 5..19 {
-                let dy = (y as f32 + 0.5 - 12.0).abs();
-                let min_x = 9.0 + dy * 1.35;
-                for x in 9..19 {
-                    if (x as f32) >= min_x {
-                        pixels[y * SZ + x] = white;
-                    }
-                }
-            }
-        }
-        Glyph::Next => {
-            set_rect(17, 5, 3, 14);
-            for y in 5..19 {
-                let dy = (y as f32 + 0.5 - 12.0).abs();
-                let max_x = 15.0 - dy * 1.35;
-                for x in 5..16 {
-                    if (x as f32) <= max_x {
-                        pixels[y * SZ + x] = white;
-                    }
-                }
+            if hits > 0 {
+                let a = ((hits * 255 + 8) / 16).min(255);
+                // Premultiplied BGRA for crisp alpha taskbar icons
+                pixels[y * SZ + x] = (a << 24) | (a << 16) | (a << 8) | a;
             }
         }
     }

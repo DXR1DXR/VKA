@@ -1079,8 +1079,10 @@ fn parse(v: &Value, albums: bool, offset: usize) -> Result<Items, String> {
         };
         let image = if albums {
             &item["photo"]
-        } else {
+        } else if item["album"]["thumb"].is_object() {
             &item["album"]["thumb"]
+        } else {
+            &item["thumb"]
         };
         let art = [
             "photo_270",
@@ -1111,11 +1113,7 @@ fn parse(v: &Value, albums: bool, offset: usize) -> Result<Items, String> {
             artist,
             seconds: item["duration"].as_u64().unwrap_or_default(),
             gain_db: None,
-            lyrics_id: if albums {
-                0
-            } else {
-                item["lyrics_id"].as_i64().unwrap_or(0)
-            },
+            has_lyrics: !albums && item["has_lyrics"].as_bool().unwrap_or(false),
             stream,
             art: art.into(),
             album,
@@ -1162,7 +1160,7 @@ fn parse_friends(v: &Value, offset: usize) -> Result<Items, String> {
             },
             seconds: 0,
             gain_db: None,
-            lyrics_id: 0,
+            has_lyrics: false,
             stream: String::new(),
             art: art.into(),
             album: Some(Section::FriendAudio { id, name }),
@@ -1240,8 +1238,8 @@ pub fn parse_vk_ids(path: &str) -> Option<(i64, i64)> {
     Some((o.parse::<i64>().ok()?, id.parse::<i64>().ok()?))
 }
 
-pub fn add_audio(account: &Account, owner_id: i64, audio_id: i64) -> Result<(), String> {
-    call(
+pub fn add_audio(account: &Account, owner_id: i64, audio_id: i64) -> Result<i64, String> {
+    let v = call(
         &account.token,
         "audio.add",
         &[
@@ -1249,7 +1247,10 @@ pub fn add_audio(account: &Account, owner_id: i64, audio_id: i64) -> Result<(), 
             ("audio_id", audio_id.to_string()),
         ],
     )?;
-    Ok(())
+    Ok(v.as_i64()
+        .or_else(|| v["items"][0]["new_audio_id"].as_i64())
+        .or_else(|| v["audio_id"].as_i64())
+        .unwrap_or(0))
 }
 
 pub fn delete_audio(account: &Account, owner_id: i64, audio_id: i64) -> Result<(), String> {
@@ -1273,18 +1274,47 @@ pub fn set_broadcast(account: &Account, audio: Option<&str>) -> Result<(), Strin
     Ok(())
 }
 
-pub fn get_lyrics(account: &Account, lyrics_id: i64) -> Result<String, String> {
+pub fn get_lyrics(
+    account: &Account,
+    owner_id: i64,
+    audio_id: i64,
+) -> Result<(Vec<crate::lyrics::LyricLine>, bool), String> {
     let v = call(
         &account.token,
         "audio.getLyrics",
-        &[("lyrics_id", lyrics_id.to_string())],
+        &[("audio_id", format!("{owner_id}_{audio_id}"))],
     )?;
-    let text = v["text"].as_str().unwrap_or_default().trim().to_string();
-    if text.is_empty() {
-        Err("Текст пуст".into())
-    } else {
-        Ok(text)
+    if let Some(ts) = v["lyrics"]["timestamps"].as_array() {
+        let mut lines = Vec::new();
+        for item in ts {
+            let line = item["line"].as_str().unwrap_or_default().trim().to_string();
+            let begin = item["begin"].as_f64().map(|ms| ms / 1000.0);
+            lines.push(crate::lyrics::LyricLine {
+                time_secs: begin,
+                text: line,
+            });
+        }
+        if !lines.is_empty() {
+            return Ok((lines, true));
+        }
     }
+    if let Some(arr) = v["lyrics"]["text"].as_array() {
+        let lines: Vec<_> = arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|s| crate::lyrics::LyricLine {
+                time_secs: None,
+                text: s.trim_end().to_string(),
+            })
+            .collect();
+        if !lines.is_empty() {
+            return Ok((lines, false));
+        }
+    }
+    if let Some(text) = v["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok((crate::lyrics::parse_plain(text), false));
+    }
+    Err("Текст пуст".into())
 }
 
 pub fn create_playlist(account: &Account, title: &str) -> Result<i64, String> {
@@ -1946,5 +1976,129 @@ mod tests {
         ));
         let ok = json!({"access_token": "abc", "user_id": 1});
         assert!(matches!(parse_login_error(&ok, ""), Ok(None)));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_session_full_suite() {
+        let settings = crate::settings::Settings::load();
+        let (stored, uid) =
+            crate::auth::stored().expect("No stored VK session in Windows Credential Manager");
+        let acc = verify_or_refresh(
+            stored.token,
+            uid,
+            stored.refresh_token,
+            stored.exchange_token,
+            &settings.device_id,
+        )
+        .expect("VK verify_or_refresh failed");
+        println!("[OK] Auth verified (uid > 0: {})", acc.id > 0);
+
+        let mine = fetch(&acc, &Section::Mine, 0, &settings.device_id).expect("Mine fetch failed");
+        let with_stream = mine.tracks.iter().filter(|t| !t.stream.is_empty()).count();
+        let with_art = mine.tracks.iter().filter(|t| !t.art.is_empty()).count();
+        let with_lyrics = mine.tracks.iter().filter(|t| t.has_lyrics).count();
+        println!(
+            "[OK] Mine: {} tracks (total {:?}, stream={}, art={}, has_lyrics={})",
+            mine.tracks.len(),
+            mine.total,
+            with_stream,
+            with_art,
+            with_lyrics
+        );
+        assert!(!mine.tracks.is_empty(), "Mine should not be empty");
+
+        let playlists = fetch(&acc, &Section::Playlists, 0, &settings.device_id)
+            .expect("Playlists fetch failed");
+        println!("[OK] Playlists: {} items", playlists.tracks.len());
+
+        let for_you =
+            fetch(&acc, &Section::ForYou, 0, &settings.device_id).expect("ForYou fetch failed");
+        println!("[OK] ForYou: {} items", for_you.tracks.len());
+
+        let friends =
+            fetch(&acc, &Section::Friends, 0, &settings.device_id).expect("Friends fetch failed");
+        println!("[OK] Friends: {} items", friends.tracks.len());
+
+        let search = fetch(
+            &acc,
+            &Section::Search("Кино Группа крови".into()),
+            0,
+            &settings.device_id,
+        )
+        .expect("Search failed");
+        println!("[OK] Search: {} tracks", search.tracks.len());
+        assert!(!search.tracks.is_empty());
+
+        let st = search.tracks.first().unwrap();
+        let (so, sid) = parse_vk_ids(&st.path).unwrap();
+        let starget = format!("{so}_{sid}");
+
+        let sim = fetch(
+            &acc,
+            &Section::Similar {
+                target: starget.clone(),
+                title: format!("Похожие: {}", st.title),
+            },
+            0,
+            &settings.device_id,
+        )
+        .expect("Similar fetch failed");
+        println!("[OK] Similar (target_audio): {} tracks", sim.tracks.len());
+        assert!(!sim.tracks.is_empty());
+
+        // Native VK audio.getLyrics
+        let (vk_lines, vk_synced) = get_lyrics(&acc, so, sid).expect("VK audio.getLyrics failed");
+        println!(
+            "[OK] VK audio.getLyrics: lines={}, synced={}",
+            vk_lines.len(),
+            vk_synced
+        );
+        assert!(!vk_lines.is_empty());
+
+        // Combined lyrics::fetch (VK + LRCLIB synced)
+        let fetched_lyrics = crate::lyrics::fetch(Some(&acc), st).expect("lyrics::fetch failed");
+        println!(
+            "[OK] lyrics::fetch: source={}, synced={}, lines={}",
+            fetched_lyrics.source,
+            fetched_lyrics.synced,
+            fetched_lyrics.lines.len()
+        );
+
+        // Broadcast set + clear
+        set_broadcast(&acc, Some(&starget)).expect("Broadcast set failed");
+        set_broadcast(&acc, None).expect("Broadcast clear failed");
+        println!("[OK] Broadcast set & clear succeeded");
+
+        // Playlist CRUD lifecycle (create -> rename -> add track -> fetch -> delete)
+        let pl_id = create_playlist(&acc, "VKA LiveTest Temp").expect("create_playlist failed");
+        let edit_res = edit_playlist(&acc, acc.id, pl_id, "VKA LiveTest Renamed");
+        let add_pl_res = add_to_playlist(&acc, acc.id, pl_id, &starget);
+        let pl_items = fetch(
+            &acc,
+            &Section::Album {
+                owner: acc.id,
+                id: pl_id,
+                key: String::new(),
+                name: "VKA LiveTest Renamed".into(),
+            },
+            0,
+            &settings.device_id,
+        );
+        let del_pl_res = delete_playlist(&acc, acc.id, pl_id);
+        edit_res.expect("edit_playlist failed");
+        add_pl_res.expect("add_to_playlist failed");
+        assert_eq!(pl_items.expect("fetch playlist failed").tracks.len(), 1);
+        del_pl_res.expect("delete_playlist failed");
+        println!("[OK] Playlist lifecycle (create/rename/add/fetch/delete) passed");
+
+        // Add + Delete audio (self-cleaning)
+        let added_id = add_audio(&acc, so, sid).expect("add_audio failed");
+        assert!(
+            added_id > 0,
+            "Expected positive new_audio_id from audio.add"
+        );
+        delete_audio(&acc, acc.id, added_id).expect("delete_audio failed");
+        println!("[OK] add_audio + delete_audio passed (new_audio_id={added_id})");
     }
 }

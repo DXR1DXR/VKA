@@ -56,14 +56,20 @@ fn read_frame(pipe: &mut File) -> std::io::Result<(u32, String)> {
     Ok((opcode, String::from_utf8_lossy(&body).into_owned()))
 }
 
-fn connect(client_id: &str) -> Option<File> {
+enum ConnectResult {
+    Connected(File),
+    InvalidClientId,
+    Unavailable,
+}
+
+fn connect(client_id: &str) -> ConnectResult {
     let id = if client_id.trim().is_empty() {
         DEFAULT_CLIENT_ID
     } else {
         client_id.trim()
     };
     if !id.chars().all(|c| c.is_ascii_digit()) || id.len() < 16 {
-        return None;
+        return ConnectResult::InvalidClientId;
     }
     for slot in 0..10 {
         let path = format!(r"\\.\pipe\discord-ipc-{slot}");
@@ -72,14 +78,17 @@ fn connect(client_id: &str) -> Option<File> {
         };
         let hs = json!({ "v": 1, "client_id": id }).to_string();
         if send_frame(&mut pipe, 0, &hs).is_ok() {
-            if let Ok((op, _)) = read_frame(&mut pipe) {
+            if let Ok((op, body)) = read_frame(&mut pipe) {
                 if op == 1 {
-                    return Some(pipe);
+                    return ConnectResult::Connected(pipe);
+                }
+                if op == 2 && body.contains("4000") {
+                    return ConnectResult::InvalidClientId;
                 }
             }
         }
     }
-    None
+    ConnectResult::Unavailable
 }
 
 fn build_activity_json(act: Option<&Activity>, nonce: u64) -> String {
@@ -141,6 +150,7 @@ impl DiscordRpc {
             let mut pipe: Option<File> = None;
             let mut active = enabled;
             let mut cid = client_id;
+            let mut invalid_cid = false;
             let mut nonce: u64 = 1;
             let mut last_attempt = std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(30))
@@ -161,6 +171,9 @@ impl DiscordRpc {
                         let cid_changed = next_cid != cid;
                         active = next_en;
                         cid = next_cid;
+                        if cid_changed {
+                            invalid_cid = false;
+                        }
                         if !active || cid_changed {
                             if let Some(p) = &mut pipe {
                                 nonce += 1;
@@ -170,7 +183,7 @@ impl DiscordRpc {
                         }
                     }
                     Msg::Set(act) => {
-                        if !active {
+                        if !active || invalid_cid {
                             continue;
                         }
                         if pipe.is_none() {
@@ -181,7 +194,14 @@ impl DiscordRpc {
                                 continue;
                             }
                             last_attempt = std::time::Instant::now();
-                            pipe = connect(&cid);
+                            match connect(&cid) {
+                                ConnectResult::Connected(f) => pipe = Some(f),
+                                ConnectResult::InvalidClientId => {
+                                    invalid_cid = true;
+                                    continue;
+                                }
+                                ConnectResult::Unavailable => continue,
+                            }
                         }
                         if let Some(p) = &mut pipe {
                             nonce += 1;

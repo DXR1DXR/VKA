@@ -1584,7 +1584,7 @@ impl App {
                                 artist: orig.artist,
                                 seconds: orig.seconds,
                                 gain_db: orig.gain_db,
-                                lyrics_id: orig.lyrics_id,
+                                has_lyrics: orig.has_lyrics,
                                 stream: String::new(),
                                 art: String::new(),
                                 album: None,
@@ -1708,7 +1708,11 @@ impl App {
                             .insert(key, (self.api.clone(), self.more, self.total));
                     }
                     self.status = if self.api.is_empty() {
-                        "Здесь пока пусто".into()
+                        if matches!(self.section, vk::Section::Similar { .. }) {
+                            "Для этого трека VK не нашёл похожих".into()
+                        } else {
+                            "Здесь пока пусто".into()
+                        }
                     } else if !matches!(self.section, vk::Section::Playlists | vk::Section::Friends)
                         && self.api.iter().all(|t| t.stream.is_empty())
                     {
@@ -2273,7 +2277,7 @@ impl App {
                                     }
                                 }
                             }
-                            if p >= 20.0 {
+                            if p >= 10.0 {
                                 self.record_play_once();
                             }
                         }
@@ -2614,7 +2618,7 @@ impl App {
                     let h = self.hwnd as usize;
                     let path = t.path.clone();
                     std::thread::spawn(move || {
-                        let res = vk::add_audio(&acc, owner_id, audio_id);
+                        let res = vk::add_audio(&acc, owner_id, audio_id).map(|_| ());
                         let _ = tx.send(Reply::Added(path, res));
                         post(h as _, BATCH, 0, 0);
                     });
