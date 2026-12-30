@@ -122,7 +122,8 @@ pub enum Action {
     ToggleLyrics,
     OpenTrackLyrics(usize),
     ScrollLyrics,
-    CycleSpeed,
+    SpeedBar,
+    SpeedBarSettings,
     ToggleNormalize,
     ToggleVkBroadcast,
     ToggleDiscordRpc,
@@ -248,6 +249,7 @@ pub struct App {
     pub stats_scroll: i32,
     pub lyrics_scroll: i32,
     pub dragging: Option<Action>,
+    pub speed_preview: Option<f64>,
     load_gen: u64,
     cache: HashMap<String, (Vec<Track>, bool, Option<usize>)>,
     last_media_key: Option<std::time::Instant>,
@@ -349,6 +351,7 @@ impl App {
             stats_scroll: 0,
             lyrics_scroll: 0,
             dragging: None,
+            speed_preview: None,
             load_gen: 0,
             cache: Default::default(),
             last_media_key: None,
@@ -1957,6 +1960,7 @@ impl App {
             self.discord.update(Some(Activity {
                 title: t.title.clone(),
                 artist: t.artist.clone(),
+                art_url: t.art.clone(),
                 playing: self.playing,
                 pos_secs: self.pos,
                 duration_secs: if self.duration > 0.0 {
@@ -1964,6 +1968,7 @@ impl App {
                 } else {
                     t.seconds as f64
                 },
+                rate: self.settings.playback_rate,
             }));
         } else {
             self.discord.clear();
@@ -2409,8 +2414,8 @@ impl App {
     }
 
     pub fn seek_bar_rect(&self) -> (i32, i32) {
-        let left_info_right = (self.w / 4).clamp(220, 310);
-        let right_controls_left = self.w - 286;
+        let left_info_right = (self.w / 4).clamp(210, 300);
+        let right_controls_left = self.w - 322;
         let span_start = left_info_right + 52;
         let span_end = right_controls_left - 56;
         let avail = (span_end - span_start).max(140);
@@ -2419,8 +2424,44 @@ impl App {
     }
 
     pub fn vol_bar_rect(&self) -> (i32, i32) {
-        let bar_w = 76;
-        (self.w - 134, bar_w)
+        let bar_w = 72;
+        (self.w - 126, bar_w)
+    }
+
+    pub fn speed_bar_rect(&self) -> (i32, i32) {
+        let (vx, _) = self.vol_bar_rect();
+        (vx - 124, 86)
+    }
+
+    pub fn settings_speed_bar_rect(&self) -> (i32, i32) {
+        let left = auth::SIDEBAR_W + 28;
+        let card_w = (self.w - left - 32).min(680);
+        (left + card_w - 198, 180)
+    }
+
+    pub fn displayed_speed(&self) -> f64 {
+        self.speed_preview.unwrap_or(self.settings.playback_rate)
+    }
+
+    pub fn commit_speed_preview(&mut self) {
+        if let Some(rate) = self.speed_preview.take() {
+            if (self.settings.playback_rate - rate).abs() > 0.001 {
+                self.settings.playback_rate = rate;
+                let _ = self.settings.save();
+                self.audio.send(Command::Rate(rate));
+                self.sync_external_status();
+            }
+        }
+    }
+
+    pub fn reset_speed(&mut self) {
+        self.speed_preview = None;
+        if (self.settings.playback_rate - 1.0).abs() > 0.001 {
+            self.settings.playback_rate = 1.0;
+            let _ = self.settings.save();
+            self.audio.send(Command::Rate(1.0));
+            self.sync_external_status();
+        }
     }
 
     pub fn act_drag(&mut self, a: Action, x: i32, y: i32) {
@@ -2483,6 +2524,16 @@ impl App {
                     let r = ((y - top) as f64 / total_h as f64).clamp(0.0, 1.0);
                     self.lyrics_scroll = (r * max_scroll as f64).round() as i32;
                 }
+            }
+            Action::SpeedBar => {
+                let (sx, sw) = self.speed_bar_rect();
+                let r = ((x - sx) as f64 / sw.max(1) as f64).clamp(0.0, 1.0);
+                self.speed_preview = Some(settings::snap_rate(r));
+            }
+            Action::SpeedBarSettings => {
+                let (sx, sw) = self.settings_speed_bar_rect();
+                let r = ((x - sx) as f64 / sw.max(1) as f64).clamp(0.0, 1.0);
+                self.speed_preview = Some(settings::snap_rate(r));
             }
             _ => {}
         }
@@ -2693,12 +2744,7 @@ impl App {
                     }
                 }
             }
-            CycleSpeed => {
-                self.settings.playback_rate =
-                    settings::next_playback_rate(self.settings.playback_rate);
-                let _ = self.settings.save();
-                self.audio.send(Command::Rate(self.settings.playback_rate));
-            }
+            SpeedBar | SpeedBarSettings => {}
             ToggleNormalize => {
                 self.settings.normalize_volume = !self.settings.normalize_volume;
                 let _ = self.settings.save();

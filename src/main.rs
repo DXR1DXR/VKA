@@ -13,6 +13,7 @@ mod stats;
 mod taskbar;
 mod ui;
 mod updater;
+mod varispeed;
 mod vk;
 use app::{Action, App, Modal, Page};
 use player::Command;
@@ -607,6 +608,9 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
                             return;
                         } else {
                             a.dragging = None;
+                            if matches!(drag, Action::SpeedBar | Action::SpeedBarSettings) {
+                                a.commit_speed_preview();
+                            }
                         }
                     }
                 }
@@ -627,6 +631,8 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
                             act,
                             Action::Seek
                                 | Action::Volume
+                                | Action::SpeedBar
+                                | Action::SpeedBarSettings
                                 | Action::ScrollTrack
                                 | Action::ScrollSettings
                                 | Action::ScrollStats
@@ -650,17 +656,37 @@ unsafe extern "system" fn window(h: HWND, msg: u32, wp: usize, lp: isize) -> isi
         WM_LBUTTONUP => {
             let mut had = false;
             change(|a| {
-                if a.dragging.take().is_some() {
+                if let Some(drag) = a.dragging.take() {
                     had = true;
+                    if matches!(drag, Action::SpeedBar | Action::SpeedBarSettings) {
+                        a.commit_speed_preview();
+                    }
                 }
             });
             if had {
                 ReleaseCapture();
+                refresh(h);
             }
         }
         WM_RBUTTONUP => {
             let mut scale = 1.0;
-            change(|a| scale = a.scale);
+            let mut reset_speed = false;
+            change(|a| {
+                scale = a.scale;
+                let x = ((lp as i16) as f64 / scale) as i32;
+                let y = ((lp >> 16) as i16 as f64 / scale) as i32;
+                if matches!(
+                    a.hit(x, y),
+                    Some(Action::SpeedBar | Action::SpeedBarSettings)
+                ) {
+                    a.reset_speed();
+                    reset_speed = true;
+                }
+            });
+            if reset_speed {
+                refresh(h);
+                return 0;
+            }
             let x = ((lp as i16) as f64 / scale) as i32;
             let y = ((lp >> 16) as i16 as f64 / scale) as i32;
             show_track_context_menu(h, x, y);

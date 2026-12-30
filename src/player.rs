@@ -1,4 +1,7 @@
-use crate::library::{artwork, Track};
+use crate::{
+    library::{artwork, Track},
+    varispeed::VarispeedPlayer,
+};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use windows::{
     core::{IInspectable, Result, HSTRING},
@@ -157,7 +160,7 @@ fn open(
         .map_err(|e| format!("SetSource: {e}"))?;
     let _ = player.SetVolume(effective_volume(vol, normalize, t.gain_db));
     if let Ok(session) = player.PlaybackSession() {
-        let _ = session.SetPlaybackRate(rate.clamp(0.5, 2.0));
+        let _ = session.SetPlaybackRate(rate.clamp(0.25, 2.0));
     }
     player.Play().map_err(|e| format!("Play: {e}"))?;
     Ok(player)
@@ -207,7 +210,25 @@ struct VolState {
     gain_db: Option<f32>,
 }
 
-fn apply(
+enum Backend {
+    Media(MediaPlayer),
+    Varispeed(VarispeedPlayer),
+}
+
+impl Backend {
+    fn close(self) {
+        match self {
+            Self::Media(old) => {
+                let _ = old.SetVolume(0.0);
+                let _ = old.Pause();
+                let _ = old.Close();
+            }
+            Self::Varispeed(vp) => vp.close(),
+        }
+    }
+}
+
+fn apply_media(
     p: &MediaPlayer,
     cmd: Command,
     tx: &Sender<(usize, Event)>,
@@ -228,7 +249,7 @@ fn apply(
             p.SetVolume(effective_volume(vs.vol, vs.normalize, vs.gain_db))?;
         }
         Command::Rate(r) => {
-            session.SetPlaybackRate(r.clamp(0.5, 2.0))?;
+            session.SetPlaybackRate(r.clamp(0.25, 2.0))?;
         }
         Command::Toggle => {
             if playing {
@@ -267,7 +288,8 @@ impl Audio {
             unsafe {
                 windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0);
             }
-            let mut player: Option<MediaPlayer> = None;
+            let mut backend: Option<Backend> = None;
+            let mut current_track: Option<Track> = None;
             let mut id = 0;
             let mut vs = VolState {
                 vol: 72,
@@ -276,42 +298,130 @@ impl Audio {
             };
             for cmd in cmds {
                 if matches!(cmd, Command::Open(..) | Command::Stop) {
-                    if let Some(old) = player.take() {
-                        let _ = old.SetVolume(0.0);
-                        let _ = old.Pause();
-                        let _ = old.Close();
+                    if let Some(old) = backend.take() {
+                        old.close();
+                    }
+                    if matches!(cmd, Command::Stop) {
+                        current_track = None;
                     }
                 }
-                if let Command::Open(n, t, v, r, norm) = cmd {
-                    id = n;
-                    vs = VolState {
-                        vol: v,
-                        normalize: norm,
-                        gain_db: t.gain_db,
-                    };
-                    match open(hwnd, n, &t, v, r, norm, &events) {
-                        Ok(p) => {
-                            player = Some(p);
-                            if !t.remote() {
-                                if let Some(bytes) = artwork(&t.path) {
-                                    emit(&events, hwnd, id, Event::Cover(bytes));
-                                }
+                match cmd {
+                    Command::Open(n, t, v, r, norm) => {
+                        id = n;
+                        let rate_state = r.clamp(0.25, 2.0);
+                        vs = VolState {
+                            vol: v,
+                            normalize: norm,
+                            gain_db: t.gain_db,
+                        };
+                        current_track = Some((*t).clone());
+                        if !t.remote() {
+                            if let Some(bytes) = artwork(&t.path) {
+                                emit(&events, hwnd, id, Event::Cover(bytes));
                             }
                         }
-                        Err(e) => emit(&events, hwnd, id, Event::Error(e)),
+                        if (rate_state - 1.0).abs() < 0.01 {
+                            match open(hwnd, n, &t, v, 1.0, norm, &events) {
+                                Ok(p) => backend = Some(Backend::Media(p)),
+                                Err(e) => emit(&events, hwnd, id, Event::Error(e)),
+                            }
+                        } else {
+                            let vp = VarispeedPlayer::open(
+                                hwnd,
+                                n,
+                                (*t).clone(),
+                                v,
+                                rate_state,
+                                norm,
+                                0.0,
+                                true,
+                                events.clone(),
+                            );
+                            backend = Some(Backend::Varispeed(vp));
+                        }
                     }
-                } else if let Some(p) = &player {
-                    if let Err(e) = apply(p, cmd, &events, hwnd, id, &mut vs) {
-                        emit(&events, hwnd, id, Event::Error(format!("{e}")));
+                    Command::Rate(new_r) => {
+                        let rate_state = new_r.clamp(0.25, 2.0);
+                        match backend.take() {
+                            Some(Backend::Varispeed(vp)) => {
+                                vp.set_rate(rate_state);
+                                backend = Some(Backend::Varispeed(vp));
+                            }
+                            Some(Backend::Media(mp)) => {
+                                if (rate_state - 1.0).abs() >= 0.01 {
+                                    let (cur_pos, was_playing) = mp
+                                        .PlaybackSession()
+                                        .ok()
+                                        .map(|s| {
+                                            let p = s
+                                                .Position()
+                                                .map(|ts| ts.Duration as f64 / 1e7)
+                                                .unwrap_or(0.0);
+                                            let pl = s
+                                                .PlaybackState()
+                                                .is_ok_and(|st| st == MediaPlaybackState::Playing);
+                                            (p, pl)
+                                        })
+                                        .unwrap_or((0.0, true));
+                                    Backend::Media(mp).close();
+                                    if let Some(t) = current_track.clone() {
+                                        let vp = VarispeedPlayer::open(
+                                            hwnd,
+                                            id,
+                                            t,
+                                            vs.vol,
+                                            rate_state,
+                                            vs.normalize,
+                                            cur_pos,
+                                            was_playing,
+                                            events.clone(),
+                                        );
+                                        backend = Some(Backend::Varispeed(vp));
+                                    }
+                                } else {
+                                    backend = Some(Backend::Media(mp));
+                                }
+                            }
+                            None => {}
+                        }
                     }
-                } else if let Command::Normalize(norm) = cmd {
-                    vs.normalize = norm;
-                } else if let Command::Volume(v) = cmd {
-                    vs.vol = v;
+                    Command::Stop => {}
+                    other => match &backend {
+                        Some(Backend::Media(p)) => {
+                            if let Err(e) = apply_media(p, other, &events, hwnd, id, &mut vs) {
+                                emit(&events, hwnd, id, Event::Error(format!("{e}")));
+                            }
+                        }
+                        Some(Backend::Varispeed(vp)) => match other {
+                            Command::Volume(v) => {
+                                vs.vol = v;
+                                vp.set_volume(vs.vol, vs.normalize, vs.gain_db);
+                            }
+                            Command::Normalize(norm) => {
+                                vs.normalize = norm;
+                                vp.set_volume(vs.vol, vs.normalize, vs.gain_db);
+                            }
+                            Command::Toggle => {
+                                vp.toggle();
+                                emit(&events, hwnd, id, Event::StateChanged);
+                            }
+                            Command::Seek(r) => vp.seek_ratio(r),
+                            Command::Poll => {
+                                let (pos, dur, pl) = vp.position();
+                                emit(&events, hwnd, id, Event::Position(pos, dur, pl));
+                            }
+                            _ => {}
+                        },
+                        None => match other {
+                            Command::Normalize(norm) => vs.normalize = norm,
+                            Command::Volume(v) => vs.vol = v,
+                            _ => {}
+                        },
+                    },
                 }
             }
-            if let Some(p) = player {
-                let _ = p.Close();
+            if let Some(old) = backend {
+                old.close();
             }
             unsafe {
                 windows_sys::Win32::System::Com::CoUninitialize();

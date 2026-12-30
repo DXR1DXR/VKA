@@ -105,26 +105,29 @@ impl Theme {
     }
 }
 
-pub const PLAYBACK_RATES: [f64; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
+pub const PLAYBACK_RATES: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
-pub fn next_playback_rate(current: f64) -> f64 {
-    for &r in &PLAYBACK_RATES {
-        if r > current + 0.01 {
-            return r;
-        }
-    }
-    PLAYBACK_RATES[0]
+pub fn snap_rate(ratio: f64) -> f64 {
+    let idx = (ratio.clamp(0.0, 1.0) * (PLAYBACK_RATES.len() - 1) as f64).round() as usize;
+    PLAYBACK_RATES[idx.min(PLAYBACK_RATES.len() - 1)]
+}
+
+pub fn rate_ratio(rate: f64) -> f64 {
+    ((rate - 0.25) / 1.75).clamp(0.0, 1.0)
 }
 
 pub fn format_rate(rate: f64) -> String {
-    if (rate - 1.0).abs() < 0.01 {
-        "1×".into()
-    } else if (rate - 2.0).abs() < 0.01 {
-        "2×".into()
-    } else if (rate - 1.5).abs() < 0.01 {
-        "1.5×".into()
-    } else {
-        format!("{rate:.2}×")
+    let q = (rate * 4.0).round() as i32;
+    match q {
+        1 => "0.25×".into(),
+        2 => "0.5×".into(),
+        3 => "0.75×".into(),
+        4 => "1×".into(),
+        5 => "1.25×".into(),
+        6 => "1.5×".into(),
+        7 => "1.75×".into(),
+        8 => "2×".into(),
+        _ => format!("{rate:.2}×"),
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "vka"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "VKA (VKAudio) desktop player for Windows"
 license = "MIT"
@@ -16,7 +16,7 @@ name = "vka-setup"
 path = "src/setup.rs"
 
 [dependencies]
-windows = { version = "0.61", features = ["Foundation","Media_Core","Media_Playback","Media_Streaming_Adaptive","Media","Storage","Storage_Streams","Storage_FileProperties","Web_Http","Web_Http_Headers","Win32_Foundation","Win32_Graphics_Gdi","Win32_System_Com","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Foundation","Media_Core","Media_Playback","Media_Streaming_Adaptive","Media","Storage","Storage_Streams","Storage_FileProperties","Web_Http","Web_Http_Headers","Win32_Foundation","Win32_Graphics_Gdi","Win32_Media_Audio","Win32_Media_MediaFoundation","Win32_Media_Multimedia","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation","Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_UI_Controls_Dialogs","Win32_UI_Input_KeyboardAndMouse","Win32_UI_Shell","Win32_System_Com","Win32_UI_HiDpi","Win32_Graphics_Dwm","Win32_System_Threading","Win32_Security","Win32_Security_Credentials","Win32_System_DataExchange","Win32_System_Memory"] }
 webview2-com = "0.38.2"
 serde = { version = "1", features = ["derive"] }

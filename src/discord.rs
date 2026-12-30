@@ -6,16 +6,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Default Discord Application ID for VKA (can be overridden in settings.json -> discord_client_id).
-pub const DEFAULT_CLIENT_ID: &str = "1323254100991180820";
+/// Public "VK Music" Discord Application ID (overridable via settings.json -> discord_client_id).
+pub const DEFAULT_CLIENT_ID: &str = "543726720289734656";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Activity {
     pub title: String,
     pub artist: String,
+    pub art_url: String,
     pub playing: bool,
     pub pos_secs: f64,
     pub duration_secs: f64,
+    pub rate: f64,
 }
 
 enum Msg {
@@ -27,7 +29,7 @@ enum Msg {
 pub struct DiscordRpc {
     tx: Sender<Msg>,
     enabled: bool,
-    last_key: Option<(String, String, bool, u64)>,
+    last_key: Option<(String, String, bool, u32, u64)>,
 }
 
 fn send_frame(pipe: &mut File, opcode: u32, payload: &str) -> std::io::Result<()> {
@@ -91,30 +93,57 @@ fn connect(client_id: &str) -> ConnectResult {
     ConnectResult::Unavailable
 }
 
+fn safe_field(s: &str, fallback: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let mut out = if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut t: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    };
+    // Discord IPC requires details/state to be at least 2 characters long
+    while out.chars().count() < 2 {
+        out.push(' ');
+    }
+    out
+}
+
 fn build_activity_json(act: Option<&Activity>, nonce: u64) -> String {
     let pid = std::process::id();
     let payload = if let Some(a) = act {
-        let details = truncate_utf8(&a.title, 120);
-        let state_text = if a.artist.trim().is_empty() {
-            "VKA · VKAudio".to_string()
+        let details = safe_field(&a.title, "VKA", 120);
+        let artist = safe_field(&a.artist, "VKA · VKAudio", 110);
+        let state_text = if a.playing {
+            artist
         } else {
-            truncate_utf8(&a.artist, 120)
+            format!("{artist} (пауза)")
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let rate = a.rate.clamp(0.25, 2.0);
+        let mut assets = json!({
+            "large_text": "VKA · VKAudio"
+        });
+        if a.art_url.starts_with("https://") && a.art_url.len() <= 256 {
+            assets["large_image"] = json!(a.art_url);
+        }
         let mut activity = json!({
             "type": 2,
             "details": details,
-            "state": if a.playing { state_text } else { format!("{state_text} (пауза)") },
-            "assets": {
-                "large_text": "VKA · VKAudio"
-            }
+            "state": state_text,
+            "assets": assets
         });
         if a.playing && a.duration_secs > 1.0 {
-            let start = now.saturating_sub(a.pos_secs.max(0.0) as u64);
-            let end = start.saturating_add(a.duration_secs.max(1.0) as u64);
+            let elapsed_real = (a.pos_secs.max(0.0) / rate).round() as u64;
+            let total_real = (a.duration_secs.max(1.0) / rate).round().max(1.0) as u64;
+            let start = now.saturating_sub(elapsed_real);
+            let end = start.saturating_add(total_real);
             activity["timestamps"] = json!({ "start": start, "end": end });
         }
         json!({
@@ -130,17 +159,6 @@ fn build_activity_json(act: Option<&Activity>, nonce: u64) -> String {
         })
     };
     payload.to_string()
-}
-
-fn truncate_utf8(s: &str, max_chars: usize) -> String {
-    let trimmed = s.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
 }
 
 impl DiscordRpc {
@@ -190,7 +208,7 @@ impl DiscordRpc {
                             if act.is_none() {
                                 continue;
                             }
-                            if last_attempt.elapsed().as_secs() < 12 {
+                            if last_attempt.elapsed().as_secs() < 5 {
                                 continue;
                             }
                             last_attempt = std::time::Instant::now();
@@ -231,9 +249,22 @@ impl DiscordRpc {
         if !self.enabled {
             return;
         }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let key = act.as_ref().map(|a| {
-            let bucket = (a.pos_secs.max(0.0) as u64) / 10;
-            (a.title.clone(), a.artist.clone(), a.playing, bucket)
+            let rate = a.rate.clamp(0.25, 2.0);
+            let rate_q = (rate * 100.0).round() as u32;
+            let expected_start = now.saturating_sub((a.pos_secs.max(0.0) / rate).round() as u64);
+            // Bucket expected_start by 4s so normal playback doesn't re-send, but seeks do immediately
+            (
+                a.title.clone(),
+                a.artist.clone(),
+                a.playing,
+                rate_q,
+                expected_start / 4,
+            )
         });
         if key == self.last_key {
             return;
@@ -261,9 +292,11 @@ mod tests {
         let act = Activity {
             title: "Звезда по имени Солнце".into(),
             artist: "Кино".into(),
+            art_url: "https://example.com/cover.jpg".into(),
             playing: true,
             pos_secs: 30.0,
             duration_secs: 225.0,
+            rate: 1.0,
         };
         let s = build_activity_json(Some(&act), 7);
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
@@ -271,11 +304,16 @@ mod tests {
         assert_eq!(v["args"]["activity"]["type"], 2);
         assert_eq!(v["args"]["activity"]["details"], "Звезда по имени Солнце");
         assert_eq!(v["args"]["activity"]["state"], "Кино");
+        assert_eq!(
+            v["args"]["activity"]["assets"]["large_image"],
+            "https://example.com/cover.jpg"
+        );
         assert!(v["args"]["activity"]["timestamps"]["end"].is_u64());
     }
 
     #[test]
-    fn builds_clear_activity_payload() {
+    fn pads_single_char_fields_and_clears() {
+        assert!(safe_field("A", "VKA", 120).chars().count() >= 2);
         let s = build_activity_json(None, 8);
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert!(v["args"]["activity"].is_null());

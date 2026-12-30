@@ -1811,16 +1811,8 @@ impl Canvas {
             self.p.text,
             500,
         );
-        let speed_label = settings::format_rate(a.settings.playback_rate);
-        self.btn(
-            Action::CycleSpeed,
-            &speed_label,
-            left + card_w - 102,
-            y + 61,
-            84,
-            28,
-            (a.settings.playback_rate - 1.0).abs() > 0.01,
-        );
+        let (sbx, sbw) = a.settings_speed_bar_rect();
+        self.speed_progress_bar(a, Action::SpeedBarSettings, sbx, y + 61, sbw, 28);
         self.hline(left + 18, y + 98, card_w - 36, self.p.border_soft);
         self.settings_toggle_row(
             left,
@@ -2889,6 +2881,73 @@ impl Canvas {
         }
     }
 
+    fn speed_progress_bar(&mut self, a: &App, act: Action, x: i32, y: i32, w: i32, h: i32) {
+        let dragging = a.dragging == Some(act);
+        let hot = self.hover == Some(act) || dragging;
+        let rate = a.displayed_speed();
+        let ratio = settings::rate_ratio(rate);
+        let non_default = (rate - 1.0).abs() > 0.01;
+
+        self.box_framed(
+            x,
+            y,
+            w,
+            h,
+            7,
+            self.p.surface,
+            if hot { self.p.muted } else { self.p.border },
+        );
+
+        let inner_w = (w - 2).max(1);
+        let fill_w = (ratio * inner_w as f64).round() as i32;
+        if fill_w > 0 {
+            let fill_alpha = if self.p.is_light {
+                if dragging {
+                    0.28
+                } else if non_default || hot {
+                    0.20
+                } else {
+                    0.13
+                }
+            } else if dragging {
+                0.22
+            } else if non_default || hot {
+                0.15
+            } else {
+                0.10
+            };
+            let fill_c = blend_px(self.p.surface, self.p.accent, fill_alpha);
+            self.fill(x + 1, y + 1, fill_w.min(inner_w), h - 2, 6, fill_c);
+        }
+
+        // Subtle marker at 1.0x position (3/7 of bar)
+        let norm_x = x + 1 + (settings::rate_ratio(1.0) * inner_w as f64).round() as i32;
+        self.vline(norm_x, y + h - 5, 3, self.p.faint);
+
+        // Crisp drag edge indicator when hovered or dragging
+        if hot {
+            let edge_x = (x + 1 + fill_w).clamp(x + 2, x + w - 3);
+            self.fill(edge_x - 1, y + 3, 2, h - 6, 1, self.p.accent);
+        }
+
+        let lbl = settings::format_rate(rate);
+        self.text_center(
+            &lbl,
+            x,
+            y,
+            w,
+            h,
+            12,
+            if hot || non_default {
+                self.p.text
+            } else {
+                self.p.muted
+            },
+            600,
+        );
+        self.hit(act, x, y, w, h);
+    }
+
     fn deck(&mut self, a: &App) {
         let y = a.h - DECK_H;
         self.fill(0, y, a.w, DECK_H, 0, self.p.sidebar);
@@ -3036,11 +3095,12 @@ impl Canvas {
         );
 
         let (vx, vw) = a.vol_bar_rect();
+        let (sx, sw) = a.speed_bar_rect();
         if a.account.is_some() {
             self.icon_btn(
                 Action::ToggleVkBroadcast,
                 "\u{e93e}",
-                vx - 150,
+                sx - 66,
                 y + 28,
                 30,
                 14,
@@ -3054,7 +3114,7 @@ impl Canvas {
         self.icon_btn(
             Action::ToggleLyrics,
             "\u{e8a5}",
-            vx - 118,
+            sx - 34,
             y + 28,
             30,
             14,
@@ -3064,37 +3124,7 @@ impl Canvas {
                 self.p.muted
             },
         );
-        let speed_lbl = settings::format_rate(a.settings.playback_rate);
-        let speed_active = (a.settings.playback_rate - 1.0).abs() > 0.01;
-        let speed_hot = self.hover == Some(Action::CycleSpeed);
-        self.box_framed(
-            vx - 84,
-            y + 30,
-            44,
-            26,
-            6,
-            if speed_active || speed_hot {
-                self.p.surface_hi
-            } else {
-                self.p.surface
-            },
-            self.p.border,
-        );
-        self.text_center(
-            &speed_lbl,
-            vx - 84,
-            y + 30,
-            44,
-            26,
-            11,
-            if speed_active || speed_hot {
-                self.p.text
-            } else {
-                self.p.muted
-            },
-            600,
-        );
-        self.hit(Action::CycleSpeed, vx - 84, y + 30, 44, 26);
+        self.speed_progress_bar(a, Action::SpeedBar, sx, y + 30, sw, 26);
 
         self.icon_btn(
             Action::Mute,
@@ -3105,7 +3135,7 @@ impl Canvas {
             } else {
                 "\u{e767}"
             },
-            vx - 34,
+            vx - 32,
             y + 28,
             30,
             15,
